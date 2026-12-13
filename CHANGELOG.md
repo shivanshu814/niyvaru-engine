@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/shivanshu814/niyvaru-engine/compare/v0.1.0...v0.1.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **release:** tag releases as vX.Y.Z ([#8](https://github.com/shivanshu814/niyvaru-engine/issues/8)) ([01f98d5](https://github.com/shivanshu814/niyvaru-engine/commit/01f98d5716ed6f41af03a5416d99ade6bb6acfd1))
+
 ## 0.1.0 (2026-12-13)
 
 
