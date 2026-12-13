@@ -13,7 +13,8 @@
           "path": "uv.lock",
           "jsonpath": "$.package[?(@.name.value=='niyvaru-engine')].version"
         }
-      ]
+      ],
+      "include-component-in-tag": false
     }
   }
 }
