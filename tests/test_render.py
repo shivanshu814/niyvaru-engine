@@ -191,3 +191,14 @@ def test_zimage_space_maps_quota_and_rejects_odd_sizes(tmp_path):
         backend(HFSpaceZImage, quota).render("p", tmp_path / "o.png", 1280, 720, 1)
     with pytest.raises(ValueError, match="16:9"):
         backend(HFSpaceZImage, GalleryClient()).render("p", tmp_path / "o.png", 1000, 1000, 1)
+
+
+def test_quota_message_is_plain_and_keeps_the_wait():
+    from niyvaru_engine.render.hf_space import _quota_message
+
+    raw = "AppError: You have exceeded your free ZeroGPU quota (60s requested vs. 29s left). "
+    raw += "Try again in 23:11:36."
+    text = _quota_message("z-image", raw)
+    assert "about 23 h 11 min" in text
+    assert "AppError" not in text
+    assert "Try again later" in _quota_message("wan", "quota exceeded")

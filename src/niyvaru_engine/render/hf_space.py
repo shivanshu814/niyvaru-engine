@@ -9,6 +9,7 @@ Spaces are community-run and can change their API; each model lives in one class
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -59,7 +60,7 @@ class _SpaceBackend:
         except Exception as err:
             message = _short(err)
             if any(marker in message.lower() for marker in QUOTA_MARKERS):
-                raise QuotaError(f"{self.name}: free GPU quota used up ({message})") from err
+                raise QuotaError(_quota_message(self.name, message)) from err
             raise RemoteError(f"{self.name} failed: {message}") from err
 
     def animate(self, image: Path, prompt: str, out: Path, seconds: float, seed: int) -> None:
@@ -170,6 +171,16 @@ def _copy_result(path: Path, out: Path, what: str) -> None:
 
 
 VIDEO_BACKENDS: dict[str, type[_SpaceBackend]] = {"wan": HFSpaceWan, "ltx": HFSpaceLTX}
+
+
+def _quota_message(name: str, message: str) -> str:
+    """A plain sentence a person can act on, keeping the wait time Hugging Face reports."""
+    wait = re.search(r"try again in (\d+):(\d+):\d+", message, re.IGNORECASE)
+    when = f" Try again in about {int(wait[1])} h {int(wait[2])} min" if wait else " Try again later"
+    return (
+        f"{name}: the free Hugging Face GPU time on this token is used up for today.{when}, "
+        "or use a token from another account with GPU time left."
+    )
 
 
 def _short(err: BaseException, limit: int = 300) -> str:
