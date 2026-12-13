@@ -1,9 +1,8 @@
 name: ci
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call: # cd.yml runs these checks before every deploy of main
 
 permissions:
   contents: read
