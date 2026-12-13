@@ -1,7 +1,7 @@
 # Niyvaru Studio on Render's free web service (512 MB RAM, no GPU).
 # GPU work runs on Hugging Face ZeroGPU with each visitor's own token; the director is an open-weights model
 # on Groq's free API (NIYVARU_DIRECTOR_API_KEY is set in the Render dashboard, never in this file).
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core \
