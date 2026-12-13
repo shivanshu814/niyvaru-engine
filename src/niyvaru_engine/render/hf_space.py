@@ -1,4 +1,7 @@
-"""Image-to-video with open-source models on free Hugging Face ZeroGPU Spaces.
+"""Open-source models on free Hugging Face ZeroGPU Spaces: Z-Image keyframes and image-to-video clips.
+
+The GPU quota is charged to the account whose token is passed, so the studio can run on a CPU-only host and
+let every person use their own free quota.
 
 Spaces are community-run and can change their API; each model lives in one class so a change stays local.
 """
@@ -6,6 +9,7 @@ Spaces are community-run and can change their API; each model lives in one class
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -49,26 +53,25 @@ class _SpaceBackend:
                 raise RemoteError(f"cannot reach Space {self.space}: {_short(err)}") from err
         return self._client
 
+    def _call(self, fn: Callable[[Any], Any]) -> Any:
+        client = self._connect()
+        try:
+            return fn(client)
+        except Exception as err:
+            message = _short(err)
+            if any(marker in message.lower() for marker in QUOTA_MARKERS):
+                raise QuotaError(_quota_message(self.name, message)) from err
+            raise RemoteError(f"{self.name} failed: {message}") from err
+
     def animate(self, image: Path, prompt: str, out: Path, seconds: float, seed: int) -> None:
         if not image.is_file():
             raise FileNotFoundError(image)
         if not 1.0 <= seconds <= 8.0:
             raise ValueError("seconds must be within 1..8")
-        client = self._connect()
-        try:
-            result = self._predict(client, image, prompt, seconds, seed)
-        except Exception as err:
-            message = _short(err)
-            if any(marker in message.lower() for marker in QUOTA_MARKERS):
-                raise QuotaError(f"{self.name}: free GPU quota used up ({message})") from err
-            raise RemoteError(f"{self.name} failed: {message}") from err
-        path = Path(result["video"] if isinstance(result, dict) else result)
-        if not path.is_file():
-            raise RemoteError(f"{self.name} returned no video file")
-        out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(f".{out.stem}.partial{out.suffix}")
-        shutil.copyfile(path, tmp)
-        tmp.replace(out)
+        result = self._call(lambda client: self._predict(client, image, prompt, seconds, seed))
+        _copy_result(
+            Path(result["video"] if isinstance(result, dict) else result), out, "video from " + self.name
+        )
 
     def _predict(self, client: Any, image: Path, prompt: str, seconds: float, seed: int) -> Any:
         raise NotImplementedError
@@ -124,7 +127,60 @@ class HFSpaceLTX(_SpaceBackend):
         return video
 
 
+class HFSpaceZImage(_SpaceBackend):
+    """Z-Image-Turbo keyframes (Apache 2.0) on the official ZeroGPU Space: no local GPU needed."""
+
+    space = "Tongyi-MAI/Z-Image-Turbo"
+    name = "z-image"
+    SIZES: frozenset[tuple[int, int]] = frozenset({(1280, 720), (1536, 864), (2048, 1152)})
+
+    def render(self, prompt: str, out: Path, width: int, height: int, seed: int) -> None:
+        if (width, height) not in self.SIZES:
+            raise ValueError(f"{width}x{height} is not a 16:9 size this Space offers")
+        result = self._call(
+            lambda client: client.predict(
+                prompt,
+                f"{width}x{height} ( 16:9 )",
+                seed,
+                9,
+                3.0,
+                False,
+                [],
+                api_name="/generate",
+            )
+        )
+        gallery = result[0] if isinstance(result, list | tuple) and result else None
+        if not gallery:
+            raise RemoteError(f"{self.name} returned no image")
+        item = gallery[0]
+        image = item.get("image") if isinstance(item, dict) else item
+        path = image.get("path") if isinstance(image, dict) else image
+        if not isinstance(path, str):
+            raise RemoteError(f"{self.name} returned no image file")
+        _copy_result(Path(path), out, "image from " + self.name)
+
+
+def _copy_result(path: Path, out: Path, what: str) -> None:
+    """Move a downloaded result into place atomically."""
+    if not path.is_file():
+        raise RemoteError(f"{what}: no file came back")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.stem}.partial{out.suffix}")
+    shutil.copyfile(path, tmp)
+    tmp.replace(out)
+
+
 VIDEO_BACKENDS: dict[str, type[_SpaceBackend]] = {"wan": HFSpaceWan, "ltx": HFSpaceLTX}
+
+
+def _quota_message(name: str, message: str) -> str:
+    """A plain sentence a person can act on, keeping the wait time Hugging Face reports."""
+    wait = re.search(r"try again in (\d+):(\d+):\d+", message, re.IGNORECASE)
+    when = f" Try again in about {int(wait[1])} h {int(wait[2])} min" if wait else " Try again later"
+    return (
+        f"{name}: the free Hugging Face GPU time on this token is used up for today.{when}, "
+        "or use a token from another account with GPU time left."
+    )
 
 
 def _short(err: BaseException, limit: int = 300) -> str:

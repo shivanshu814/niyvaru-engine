@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Niyvaru Studio</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="/" id="home">Niyvaru <em>Studio</em></a>
+    <span class="credit">Routes and names from OpenStreetMap. Scenery is AI-generated.</span>
+  </header>
+
+  <main>
+    <section class="composer" id="composer-wrap">
+      <h1 class="ask" id="ask">Where should we walk?</h1>
+      <form id="composer" autocomplete="off">
+        <div class="input">
+          <textarea id="prompt" maxlength="1000" rows="2" required
+            placeholder="From Address Jabal Omar in Makkah to King Fahd Gate at golden hour"></textarea>
+          <button id="go" type="submit">Make video</button>
+        </div>
+        <div class="options">
+          <div class="segmented" role="radiogroup" aria-label="Video model" id="models">
+            <label><input type="radio" name="model" value="wan" checked><span>Wan 2.2<small>best motion</small></span></label>
+            <label><input type="radio" name="model" value="ltx"><span>LTX<small>faster</small></span></label>
+            <label><input type="radio" name="model" value="stills"><span>Stills<small>free, no GPU</small></span></label>
+          </div>
+          <div class="examples" id="examples"></div>
+        </div>
+        <div class="token" id="tokenBox" hidden>
+          <div class="token-row">
+            <input type="password" id="token" placeholder="Your Hugging Face token (hf_...)" autocomplete="off"
+              spellcheck="false" aria-label="Hugging Face token">
+            <a href="https://huggingface.co/settings/tokens/new?tokenType=read" target="_blank"
+              rel="noopener noreferrer">Get a free token</a>
+          </div>
+          <label class="remember"><input type="checkbox" id="remember" checked> Remember on this device</label>
+          <p class="hint">Images and clips run on your free Hugging Face GPU time, about one video a day on a free
+            account; shots beyond it become slow push-ins. The token goes only with your request and is not
+            stored on the server.</p>
+        </div>
+        <div class="account" id="account" hidden>
+          <div class="account-head"><b id="accName"></b> <span class="chip" id="accPlan"></span></div>
+          <div class="meter" aria-hidden="true"><span id="accBar"></span></div>
+          <p id="accLine"></p>
+          <p id="accWarn" class="warn" hidden></p>
+        </div>
+        <p id="formError" class="error" hidden></p>
+      </form>
+    </section>
+
+    <section class="job" id="job" hidden>
+      <div class="job-head">
+        <div class="titles">
+          <p class="eyebrow" id="eyebrow">Video</p>
+          <h2 id="title"></h2>
+          <p class="prompt-echo" id="promptEcho"></p>
+        </div>
+        <div class="clock">
+          <span class="chip" id="status"></span>
+          <span class="elapsed" id="total">0s</span>
+          <span class="eta" id="eta"></span>
+        </div>
+      </div>
+
+      <dl class="facts" id="facts" hidden>
+        <div><dt>From</dt><dd id="fFrom"></dd></div>
+        <div><dt>To</dt><dd id="fTo"></dd></div>
+        <div><dt>Walk</dt><dd id="fWalk"></dd></div>
+        <div><dt>Shots</dt><dd id="fShots"></dd></div>
+      </dl>
+
+      <ol class="steps" id="steps"></ol>
+      <p class="error banner" id="jobError" hidden></p>
+
+      <div class="screen" id="screen">
+        <div class="screen-empty" id="screenEmpty">
+          <span class="pulse"></span>
+          <span id="screenMsg">Getting ready</span>
+        </div>
+        <img id="screenImg" alt="" hidden>
+        <video id="screenVideo" muted loop playsinline autoplay hidden></video>
+        <video id="finalVideo" controls playsinline hidden></video>
+        <div class="screen-caption" id="screenCaption" hidden></div>
+      </div>
+      <div class="final-actions" id="finalActions" hidden>
+        <button type="button" id="playFinal" class="ghost">Play final video</button>
+        <a id="download" class="button" download>Download MP4</a>
+        <span class="muted" id="finalNote"></span>
+      </div>
+
+      <h3 class="section">Storyboard</h3>
+      <div class="board" id="board"></div>
+      <p class="muted" id="boardEmpty">The storyboard appears once the route is planned.</p>
+
+      <details class="log-wrap">
+        <summary>Live log <span class="muted" id="logCount"></span></summary>
+        <ol class="log" id="log"></ol>
+      </details>
+    </section>
+
+    <section class="recent" id="recentWrap" hidden>
+      <h3 class="section">Recent videos</h3>
+      <div class="recent-grid" id="recent"></div>
+    </section>
+  </main>
+</body>
+</html>

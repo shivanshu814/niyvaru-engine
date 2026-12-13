@@ -40,3 +40,19 @@ def test_parser_rejects_unknown_model():
 
 def test_shot_ids_are_zero_padded():
     assert cli._only(["3", "04"]) == ["03", "04"]
+
+
+def test_studio_command_wires_the_app(monkeypatch, tmp_path):
+    import uvicorn
+
+    seen = {}
+
+    def run(app, host, port, log_level):
+        seen.update(app=app, host=host, port=port)
+
+    monkeypatch.setattr(uvicorn, "run", run)
+    monkeypatch.setenv("NIYVARU_PROJECTS_DIR", str(tmp_path))
+    monkeypatch.setenv("NIYVARU_DIRECTOR_URL", "off")
+    assert cli.main(["studio", "--port", "8123"]) == 0
+    assert (seen["host"], seen["port"]) == ("127.0.0.1", 8123)
+    assert seen["app"].title == "Niyvaru Studio"

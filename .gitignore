@@ -20,3 +20,6 @@ context/
 .claude/skills/founder-update/
 .claude/settings.local.json
 .DS_Store
+.hf_write_token
+.groq_key
+.render_key

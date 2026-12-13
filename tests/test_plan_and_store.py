@@ -109,3 +109,14 @@ def test_write_atomic_leaves_no_temp_file_on_failure(tmp_path, monkeypatch):
         write_atomic(target, "new")
     assert target.read_text() == "old"
     assert [p.name for p in tmp_path.iterdir()] == ["a.json"]
+
+
+def test_settings_treat_empty_env_values_as_unset():
+    from niyvaru_engine.config import Settings
+
+    s = Settings.from_env(
+        {"NIYVARU_FFMPEG_BIN": "", "NIYVARU_DIRECTOR_URL": " ", "NIYVARU_DIRECTOR_MODEL": "q"}
+    )
+    assert s.ffmpeg_bin == "ffmpeg"
+    assert s.director_url == Settings.director_url
+    assert s.director_model == "q"

@@ -92,3 +92,31 @@ niyvaru-engine/
 - `niyvaru run` produces an MP4 for the Makkah route with title, labels, distance and a mini map.
 - Tests pass, ruff and mypy are clean.
 - README explains setup, run and cost.
+
+## Prompt Studio (branch `feat/prompt-studio`)
+
+Type one sentence, watch the video being made. A local web app on top of the same pipeline.
+
+```mermaid
+flowchart LR
+    P[Prompt] --> D[Director<br/>local LLM: Qwen2.5-7B via mlx-lm]
+    D -->|brief: from, to, who, mood, length| G[Geo + plan]
+    G --> R[Director rewrites shot prompts<br/>from route facts]
+    R --> K[Keyframes] --> C[Clips<br/>stills fallback on quota stop] --> V[Compose]
+    K & C & V -->|events| J[(events.jsonl)]
+    J -->|Server-Sent Events| UI[Browser: stages, timers,<br/>keyframes, clips, final video]
+```
+
+- **Director**: any OpenAI-compatible chat endpoint (default `mlx_lm.server` on localhost, also Ollama or
+  LM Studio). Two calls: prompt to a validated brief, then route facts to per-shot prompts. Output is strict
+  JSON, validated and clamped; on any failure the deterministic planner is used, so a bad LLM answer never
+  blocks a video.
+- **Gazetteer**: pinned places Nominatim cannot find by name (Haram gates) resolve from `data/places.json`.
+- **Progress events**: each stage emits `started`, `done`, `failed`, `skipped` or `fallback` with timings and
+  the artifact path. Events are appended to `projects/<slug>/jobs/<job>.jsonl` and streamed to the browser.
+- **One job at a time**: the Mac GPU is one resource. Further jobs wait in a queue and show as queued.
+- **Quota stop**: in the studio, a shot whose clip hits the free quota falls back to a stills clip and is
+  marked as such, so a video always finishes.
+- **Server**: FastAPI + uvicorn, bound to 127.0.0.1 by default. Media is served only from inside a project
+  folder, by allow-listed file type. Prompts are capped at 1,000 characters.
+- New dependencies: `fastapi` (API and SSE), `uvicorn` (server). Nothing else.

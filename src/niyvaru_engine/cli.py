@@ -6,6 +6,7 @@ niyvaru clips <slug> -m wan          # or ltx, or stills (free, local)
 niyvaru compose <slug> -m wan
 niyvaru run --from ... --to ... -m wan
 niyvaru show <slug>
+niyvaru studio                       # web app: prompt in, live progress, video out
 """
 
 from __future__ import annotations
@@ -88,6 +89,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("slug")
     p.add_argument("-m", "--model", choices=MODELS, default="wan")
 
+    p = sub.add_parser("studio", help="web app: type a prompt, watch the video being made")
+    p.add_argument("--host", default="127.0.0.1", help="bind address (default: this machine only)")
+    p.add_argument("--port", type=int, default=8000)
+
     p = sub.add_parser("run", help="every stage, resuming where it stopped")
     add_route_args(p)
     p.add_argument("-m", "--model", choices=MODELS, default="wan")
@@ -118,7 +123,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
 
+def _studio(settings: Settings, host: str, port: int) -> int:
+    import uvicorn  # imported here so the plain CLI does not pay for the web stack
+
+    from niyvaru_engine.studio.wiring import build_app
+
+    if host not in {"127.0.0.1", "localhost", "::1"} and not settings.hosted:
+        log.warning("studio has no login; binding to %s exposes this machine's GPU and token", host)
+    mode = "hosted: each person brings a Hugging Face token" if settings.hosted else "local"
+    log.info("studio: http://%s:%d  (%s; director: %s)", host, port, mode, settings.director_url)
+    uvicorn.run(build_app(settings), host=host, port=port, log_level="warning")
+    return 0
+
+
 def _dispatch(args: argparse.Namespace, settings: Settings) -> int:
+    if args.command == "studio":
+        return _studio(settings, args.host, args.port)
     if args.command in {"plan", "run"}:
         store, project = pipeline.plan(
             settings,
