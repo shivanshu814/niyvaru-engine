@@ -7,7 +7,7 @@ services:
     dockerfilePath: ./deploy/render/Dockerfile
     dockerContext: .
     healthCheckPath: /api/config
-    autoDeploy: true
+    autoDeploy: false # deploys come from .github/workflows/cd.yml after checks pass
     branch: main
     envVars:
       - key: NIYVARU_DIRECTOR_API_KEY

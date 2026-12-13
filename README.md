@@ -258,6 +258,25 @@ jobs and their files are evicted after 100.
 | `GET /api/jobs/{id}/events` | Server-Sent Events; resumes from `Last-Event-ID` or `?after=<seq>` |
 | `GET /api/jobs/{id}/files/{path}` | a keyframe, clip, plan or the final video of that job |
 
+## CI/CD
+
+```mermaid
+flowchart LR
+    PR[Pull request] --> CI[ci: format, lint, types, tests with coverage]
+    CI --> M[Squash merge to main]
+    M --> CK[cd: same checks]
+    CK --> IMG[Image: build, Trivy scan, push ghcr.io tagged with the SHA]
+    IMG --> DEP[Render deploy of that commit]
+    DEP --> SM[Smoke test of the live URL]
+    M --> RP[release-please: release PR, CHANGELOG, tag, GitHub release]
+```
+
+- Render auto-deploy is off; only `cd.yml` deploys, and only after the checks and the image scan pass.
+- Secrets in GitHub Actions: `RENDER_API_KEY`, `RENDER_SERVICE_ID`. The Groq key lives only in Render.
+  Render has no OIDC, so its API key is a long-lived secret: rotate it on a schedule.
+- Releases are automated by release-please from Conventional Commits; never tag or edit `CHANGELOG.md` by hand.
+- Rollback: revert the commit on `main` (the pipeline redeploys), or redeploy a previous deploy in Render.
+
 ## Code layout
 
 ```
