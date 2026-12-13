@@ -60,4 +60,6 @@ def build_app(settings: Settings) -> FastAPI:
     manager = JobManager(
         make_runner(settings, build_backends(settings)), settings.projects_dir / "_studio", on_evict=evict
     )
-    return create_app(manager, settings.projects_dir, hosted=settings.hosted)
+    return create_app(
+        manager, settings.projects_dir, hosted=settings.hosted, host_token=lambda: _host_token(settings)
+    )

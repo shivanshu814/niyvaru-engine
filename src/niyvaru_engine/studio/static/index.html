@@ -42,6 +42,12 @@
             account; shots beyond it become slow push-ins. The token goes only with your request and is not
             stored on the server.</p>
         </div>
+        <div class="account" id="account" hidden>
+          <div class="account-head"><b id="accName"></b> <span class="chip" id="accPlan"></span></div>
+          <div class="meter" aria-hidden="true"><span id="accBar"></span></div>
+          <p id="accLine"></p>
+          <p id="accWarn" class="warn" hidden></p>
+        </div>
         <p id="formError" class="error" hidden></p>
       </form>
     </section>
@@ -81,6 +87,7 @@
         <div class="screen-caption" id="screenCaption" hidden></div>
       </div>
       <div class="final-actions" id="finalActions" hidden>
+        <button type="button" id="playFinal" class="ghost">Play final video</button>
         <a id="download" class="button" download>Download MP4</a>
         <span class="muted" id="finalNote"></span>
       </div>

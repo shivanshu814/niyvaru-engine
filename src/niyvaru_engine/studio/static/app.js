@@ -170,9 +170,12 @@ function onEvent(ev) {
     } else if (ev.status === "done" || ev.status === "failed") {
       st.jobEndedAt = ev.ts;
       st.status = ev.status;
-      if (ev.status === "done") st.output = ev.artifact;
-      else st.error = ev.message;
+      if (ev.status === "done") {
+        st.output = ev.artifact;
+        st.focus = null; // show the finished film, not the last shot someone clicked
+      } else st.error = ev.message;
       st.active = null;
+      refreshAccount();
       refreshJob();
       refreshRecent();
     }
@@ -332,13 +335,16 @@ function renderScreen() {
     fin.hidden = false;
     img.hidden = vid.hidden = empty.hidden = caption.hidden = true;
     $("finalActions").hidden = false;
-    $("download").href = url;
+    $("download").href = `${url}?download=1`;
+    $("playFinal").hidden = true;
     $("finalNote").textContent = `Made in ${fmt(st.jobEndedAt - st.jobStartedAt)}. Scenery is AI-generated; the route is real.`;
     return;
   }
   fin.hidden = true;
   if (!fin.paused) fin.pause();
   $("finalActions").hidden = !(st.status === "done" && st.output);
+  $("playFinal").hidden = false;
+  if (st.output) $("download").href = `${fileUrl(st.job.id, st.output)}?download=1`;
 
   const pick = st.focus !== null ? { shot: st.focus } : st.latest;
   if (pick) {
@@ -572,6 +578,13 @@ function setupComposer() {
       $("go").disabled = false;
     }
   });
+  $("playFinal").addEventListener("click", () => {
+    if (!current) return;
+    current.state.focus = null;
+    renderScreen();
+    renderBoard();
+    $("screen").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
   $("home").addEventListener("click", (e) => {
     e.preventDefault();
     if (current && current.stream) current.stream.close();
@@ -580,7 +593,83 @@ function setupComposer() {
     $("job").hidden = true;
     history.replaceState(null, "", "/");
     refreshRecent();
+    refreshAccount();
   });
+}
+
+// ---------- Hugging Face account and free GPU time ----------
+
+let accountTicket = 0;
+async function refreshAccount() {
+  const token = $("token").value.trim();
+  const box = $("account");
+  if (config.token_required && !/^hf_[A-Za-z0-9]{20,80}$/.test(token)) {
+    box.hidden = true;
+    return;
+  }
+  const ticket = ++accountTicket;
+  let acc;
+  try {
+    acc = await api("/api/account", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(token ? { hf_token: token } : {}),
+    });
+  } catch (err) {
+    if (ticket !== accountTicket) return;
+    box.hidden = false;
+    $("accName").textContent = "Token not accepted";
+    $("accPlan").textContent = "";
+    $("accLine").textContent = String(err.message || err);
+    $("accBar").style.width = "0";
+    $("accWarn").hidden = true;
+    return;
+  }
+  if (ticket !== accountTicket) return;
+  renderAccount(acc);
+}
+
+function renderAccount(acc) {
+  $("account").hidden = false;
+  $("accName").textContent = acc.name || "Hugging Face account";
+  $("accPlan").textContent = acc.is_pro ? "PRO" : "Free";
+  $("accPlan").className = `chip ${acc.is_pro ? "done" : ""}`;
+  const bar = $("accBar");
+  const warn = $("accWarn");
+  if (acc.gpu_left_s === null || acc.gpu_total_s === null) {
+    $("accLine").textContent = "GPU time left could not be read for this token; rendering still works.";
+    bar.style.width = "0";
+    warn.hidden = true;
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, (acc.gpu_left_s / acc.gpu_total_s) * 100));
+  bar.style.width = `${pct}%`;
+  bar.className = pct < 10 ? "empty" : pct < 35 ? "low" : "";
+  const parts = [`GPU time left today: ${fmt(acc.gpu_left_s)} of ${fmt(acc.gpu_total_s)}`];
+  if (acc.runs_left !== null && acc.runs_limit !== null) parts.push(`${acc.runs_left} of ${acc.runs_limit} GPU runs left`);
+  if (acc.gpu_resets_at) {
+    const wait = (Date.parse(acc.gpu_resets_at) - Date.now()) / 1000;
+    if (wait > 0) parts.push(`resets in ${fmt(wait)}`);
+  }
+  $("accLine").textContent = parts.join(", ");
+  // Each image and each clip is one GPU run; an image reserves about 60 s, a Wan clip about 105 s.
+  const runs = acc.runs_left ?? Infinity;
+  if (!config.images_use_gpu_quota) {
+    // Images render on this machine; only clips use GPU time.
+    const clips = Math.min(runs, Math.floor(acc.gpu_left_s / 105));
+    warn.textContent = clips < 1
+      ? "No GPU time left for AI clips today: images still render here and clips become slow push-ins."
+      : `Enough GPU time for about ${clips} AI clips; the rest become slow push-ins.`;
+    warn.hidden = clips >= 9;
+    return;
+  }
+  if (acc.gpu_left_s < 60 || runs < 1) {
+    warn.textContent = "Not enough GPU time left today to paint images. Try after the reset, or use another account's token.";
+    warn.hidden = false;
+  } else if (runs < 8 || acc.gpu_left_s < 300) {
+    warn.textContent = `Enough for about ${Math.min(runs, Math.floor(acc.gpu_left_s / 60))} images; clips beyond your quota become slow push-ins.`;
+    warn.hidden = false;
+  } else warn.hidden = true;
 }
 
 async function loadConfig() {
@@ -592,6 +681,12 @@ async function loadConfig() {
   $("tokenBox").hidden = !config.token_required;
   const saved = localStorage.getItem(TOKEN_KEY);
   if (saved) $("token").value = saved;
+  let typing;
+  $("token").addEventListener("input", () => {
+    clearTimeout(typing);
+    typing = setTimeout(refreshAccount, 600);
+  });
+  refreshAccount();
 }
 
 setupComposer();

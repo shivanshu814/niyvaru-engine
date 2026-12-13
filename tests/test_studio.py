@@ -468,3 +468,141 @@ def test_hosted_eviction_removes_project_files(tmp_path):
     job = Job("a" * 12, "p", "wan", 0.0, slug="old-walk")
     captured["evict"](job)
     assert not folder.exists()
+
+
+# ---- account and GPU time ----
+
+
+def account_transport(who_status=200, quota_status=200, quota=None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == f"Bearer {TOKEN}"
+        if request.url.path.endswith("/whoami-v2"):
+            return httpx.Response(who_status, json={"name": "abdi", "isPro": False})
+        body = quota if quota is not None else {
+            "base": 300, "current": 29.3, "resetsAt": "2026-12-14T19:06:09Z",
+            "runs": {"used": 6, "limit": 8, "remaining": 2},
+        }  # fmt: skip
+        return httpx.Response(quota_status, json=body)
+
+    return httpx.MockTransport(handler)
+
+
+def test_account_check_reads_profile_and_quota():
+    from niyvaru_engine.studio.hf_account import check
+
+    acc = check(TOKEN, transport=account_transport())
+    assert (acc.name, acc.is_pro, acc.gpu_total_s, acc.runs_left, acc.runs_limit) == (
+        "abdi",
+        False,
+        300.0,
+        2,
+        8,
+    )
+    assert acc.gpu_left_s == pytest.approx(29.3)
+    assert acc.gpu_resets_at == "2026-12-14T19:06:09Z"
+
+
+def test_account_check_survives_missing_quota_scope():
+    from niyvaru_engine.studio.hf_account import check
+
+    acc = check(TOKEN, transport=account_transport(quota_status=403))
+    assert acc.name == "abdi"
+    assert acc.gpu_left_s is None
+
+
+def test_account_check_rejects_bad_tokens_and_reports_outages():
+    from niyvaru_engine.errors import RemoteError
+    from niyvaru_engine.studio.hf_account import InvalidToken, check
+
+    with pytest.raises(InvalidToken):
+        check(TOKEN, transport=account_transport(who_status=401))
+    with pytest.raises(RemoteError):
+        check(TOKEN, transport=account_transport(who_status=500))
+
+    def down(request):
+        raise httpx.ConnectError("no route")
+
+    with pytest.raises(RemoteError, match="unreachable"):
+        check(TOKEN, transport=httpx.MockTransport(down))
+
+
+def test_parse_quota_ignores_junk():
+    from niyvaru_engine.studio.hf_account import parse_quota
+
+    assert parse_quota("nope")["gpu_left_s"] is None
+    odd = parse_quota({"base": True, "current": -5, "runs": "x", "resetsAt": 3})
+    assert odd["gpu_total_s"] is None and odd["gpu_left_s"] == 0.0 and odd["runs_left"] is None
+    assert odd["gpu_resets_at"] is None
+
+
+def test_account_endpoint(tmp_path, settings):
+    from niyvaru_engine.errors import RemoteError
+    from niyvaru_engine.studio.hf_account import Account, InvalidToken
+
+    def fake_check(token):
+        if token == TOKEN:
+            return Account("abdi", False, 300.0, 29.0, None, 2, 8)
+        if token == "hf_" + "b" * 34:
+            raise InvalidToken("Hugging Face does not accept this token")
+        raise RemoteError("Hugging Face is unreachable")
+
+    m = manager(tmp_path)
+    with TestClient(create_app(m, settings.projects_dir, hosted=True, account_check=fake_check)) as client:
+        ok = client.post("/api/account", json={"hf_token": TOKEN})
+        assert ok.status_code == 200 and ok.json()["gpu_left_s"] == 29.0 and TOKEN not in ok.text
+        assert client.post("/api/account", json={}).json()["code"] == "token_required"
+        assert client.post("/api/account", json={"hf_token": "hf_" + "b" * 34}).status_code == 401
+        assert client.post("/api/account", json={"hf_token": "hf_" + "c" * 34}).status_code == 502
+    with TestClient(
+        create_app(m, settings.projects_dir, host_token=lambda: TOKEN, account_check=fake_check)
+    ) as local:
+        assert local.post("/api/account", json={}).json()["name"] == "abdi"  # local uses the host token
+
+
+def test_download_sets_attachment(api, settings):
+    m = api.manager
+    job = m.submit("A to B", "wan")
+    m.update(job, slug="demo2")
+    out = ProjectStore(settings.projects_dir, "demo2").dir / "out"
+    out.mkdir(parents=True)
+    (out / "demo2-wan.mp4").write_bytes(b"mp4")
+    inline = api.get(f"/api/jobs/{job.id}/files/out/demo2-wan.mp4")
+    assert "content-disposition" not in inline.headers
+    attached = api.get(f"/api/jobs/{job.id}/files/out/demo2-wan.mp4?download=1")
+    assert attached.headers["content-disposition"].startswith("attachment")
+
+
+def test_jobs_survive_a_restart_without_their_token(tmp_path):
+    m = manager(tmp_path)
+    done = m.submit("A to B", "wan", token=TOKEN)
+    m.update(done, title="Walk", slug="walk")
+    m.run_one(done)
+    cut = m.submit("C to D", "stills")
+    m.update(cut, status="running")
+    (tmp_path / "_studio" / "zzzz.json").write_text("{}")  # ignored: not a job id
+    (tmp_path / "_studio" / f"{'b' * 12}.json").write_text("not json")  # unreadable: skipped
+
+    again = manager(tmp_path)
+    restored = again.get(done.id)
+    assert restored is not None
+    assert (restored.status, restored.title, restored.slug, restored.output) == (
+        "done",
+        "Walk",
+        "walk",
+        "out/x.mp4",
+    )
+    assert restored.token == "" and restored.owner == ""
+    assert [e["status"] for e in restored.events][-1] == "done"
+    assert TOKEN not in (tmp_path / "_studio" / f"{done.id}.json").read_text()
+    stopped = again.get(cut.id)
+    assert stopped is not None and stopped.status == "failed" and "restarted" in stopped.error
+    assert again.get("b" * 12) is None
+
+
+def test_evicted_jobs_lose_their_files(tmp_path):
+    m = manager(tmp_path, max_kept=0)
+    job = m.submit("A to B", "wan")
+    m.run_one(job)
+    m.submit("C to D", "wan")
+    assert not (tmp_path / "_studio" / f"{job.id}.json").exists()
+    assert not (tmp_path / "_studio" / f"{job.id}.jsonl").exists()

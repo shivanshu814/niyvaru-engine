@@ -114,6 +114,52 @@ class JobManager:
         self._changed = threading.Condition()
         self._queue: queue.Queue[Job | None] = queue.Queue()
         self._worker: threading.Thread | None = None
+        self._restore()
+
+    # persistence: <id>.json holds the summary (never the token), <id>.jsonl the events
+
+    def _restore(self) -> None:
+        """Bring back jobs from an earlier run, so finished videos survive a restart."""
+        if not self._log_dir.is_dir():
+            return
+        for meta in self._log_dir.glob("*.json"):
+            if not JOB_ID.match(meta.stem):
+                continue
+            try:
+                data = json.loads(meta.read_text("utf-8"))
+                log_file = meta.with_suffix(".jsonl")
+                lines = log_file.read_text("utf-8").splitlines() if log_file.is_file() else []
+                events = [json.loads(line) for line in lines if line.strip()]
+                job = Job(
+                    id=meta.stem,
+                    prompt=str(data["prompt"]),
+                    video_model=str(data["video_model"]),
+                    created_at=float(data["created_at"]),
+                    status=data["status"] if data["status"] in {"done", "failed"} else "failed",
+                    title=str(data.get("title") or ""),
+                    slug=data.get("slug"),
+                    output=data.get("output"),
+                    error=str(data.get("error") or ""),
+                    events=events,
+                )
+            except (OSError, ValueError, KeyError, TypeError) as err:
+                log.warning("skipping unreadable job %s: %s", meta.stem, err)
+                continue
+            self._jobs[job.id] = job
+            if data["status"] not in {"done", "failed"}:  # it was cut off by the restart
+                job.error = "stopped because the studio restarted; make the video again"
+                self.record(job, ProgressEvent("job", "failed", message=job.error).to_json())
+                self._save_meta(job)
+
+    def _save_meta(self, job: Job) -> None:
+        try:
+            self._log_dir.mkdir(parents=True, exist_ok=True)
+            data = {k: v for k, v in job.summary().items() if k not in {"id", "events"}}
+            tmp = self._log_dir / f".{job.id}.json.partial"
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._log_dir / f"{job.id}.json")
+        except OSError as err:
+            log.warning("could not save job %s: %s", job.id, err)
 
     # lifecycle
 
@@ -144,6 +190,7 @@ class JobManager:
                 uuid.uuid4().hex[:12], prompt, video_model, created_at=self._clock(), token=token, owner=owner
             )
             self._jobs[job.id] = job
+        self._save_meta(job)
         self._evict_old()
         self.record(job, ProgressEvent("job", "queued").to_json())
         self._queue.put(job)
@@ -167,6 +214,8 @@ class JobManager:
             for job in evicted:
                 del self._jobs[job.id]
         for job in evicted:
+            for suffix in (".json", ".jsonl"):
+                (self._log_dir / f"{job.id}{suffix}").unlink(missing_ok=True)
             if self._on_evict is not None:
                 try:
                     self._on_evict(job)
@@ -213,6 +262,7 @@ class JobManager:
             for key, value in changes.items():
                 setattr(job, key, value)
             self._changed.notify_all()
+        self._save_meta(job)
 
     def _append_log(self, job_id: str, event: dict[str, Any]) -> None:
         try:

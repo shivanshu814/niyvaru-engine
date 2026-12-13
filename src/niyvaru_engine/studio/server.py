@@ -8,7 +8,7 @@ Tokens are never logged, stored on disk or returned.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from importlib import resources
 from pathlib import Path
@@ -21,7 +21,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from niyvaru_engine.director import MAX_PROMPT_CHARS
+from niyvaru_engine.errors import RemoteError
 from niyvaru_engine.store import ProjectStore
+from niyvaru_engine.studio import hf_account
 from niyvaru_engine.studio.jobs import JOB_ID, Busy, JobManager, QueueFull
 
 MEDIA_TYPES = {".png": "image/png", ".mp4": "video/mp4", ".json": "application/json"}
@@ -44,6 +46,12 @@ class JobRequest(BaseModel):
     hf_token: str | None = Field(default=None, pattern=r"^hf_[A-Za-z0-9]{20,80}$", repr=False)
 
 
+class TokenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    hf_token: str | None = Field(default=None, pattern=r"^hf_[A-Za-z0-9]{20,80}$", repr=False)
+
+
 def problem(status: int, code: str, message: str, **extra: Any) -> JSONResponse:
     body = {"type": "about:blank", "status": status, "code": code, "title": message, **extra}
     return JSONResponse(body, status_code=status, media_type="application/problem+json")
@@ -55,7 +63,14 @@ def _sse(event: dict[str, Any] | None) -> str:
     return f"id: {event['seq']}\nevent: progress\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-def create_app(manager: JobManager, projects_dir: Path, *, hosted: bool = False) -> FastAPI:
+def create_app(
+    manager: JobManager,
+    projects_dir: Path,
+    *,
+    hosted: bool = False,
+    host_token: Callable[[], str] = lambda: "",
+    account_check: Callable[[str], hf_account.Account] = hf_account.check,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         manager.start()
@@ -89,7 +104,25 @@ def create_app(manager: JobManager, projects_dir: Path, *, hosted: bool = False)
 
     @app.get("/api/config")
     def config() -> dict[str, Any]:
-        return {"token_required": hosted, "max_prompt_chars": MAX_PROMPT_CHARS}
+        # Hosted: images and clips use the person's ZeroGPU time. Local: images render on this machine.
+        return {
+            "token_required": hosted,
+            "images_use_gpu_quota": hosted,
+            "max_prompt_chars": MAX_PROMPT_CHARS,
+        }
+
+    @app.post("/api/account")
+    def account(body: TokenRequest) -> Any:
+        """Who the token belongs to and how much free GPU time it has left today."""
+        token = body.hf_token or ("" if hosted else host_token())
+        if not token:
+            return problem(422, "token_required", "add your Hugging Face token")
+        try:
+            return account_check(token).to_json()
+        except hf_account.InvalidToken as err:
+            return problem(401, "invalid_token", str(err))
+        except RemoteError as err:
+            return problem(502, "upstream_error", str(err))
 
     @app.post("/api/jobs", status_code=201)
     def submit(body: JobRequest) -> Any:
@@ -134,7 +167,7 @@ def create_app(manager: JobManager, projects_dir: Path, *, hosted: bool = False)
         return StreamingResponse(stream(), media_type="text/event-stream", headers=headers)
 
     @app.get("/api/jobs/{job_id}/files/{path:path}")
-    def file(job_id: str, path: str) -> Any:
+    def file(job_id: str, path: str, download: bool = False) -> Any:
         found = manager.get(job_id)
         if found is None or found.slug is None:
             return problem(404, "job_not_found", "no such job")
@@ -143,7 +176,10 @@ def create_app(manager: JobManager, projects_dir: Path, *, hosted: bool = False)
         if not target.is_relative_to(root) or target.suffix not in MEDIA_TYPES or not target.is_file():
             return problem(404, "file_not_found", "no such file")
         return FileResponse(
-            target, media_type=MEDIA_TYPES[target.suffix], headers={"Cache-Control": "no-cache"}
+            target,
+            media_type=MEDIA_TYPES[target.suffix],
+            headers={"Cache-Control": "no-cache"},
+            filename=target.name if download else None,  # sets Content-Disposition: attachment
         )
 
     return app

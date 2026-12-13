@@ -21,6 +21,7 @@ class Settings:
     osrm_foot_url: str = "https://routing.openstreetmap.de/routed-foot"
     overpass_urls: tuple[str, ...] = (
         "https://overpass-api.de/api/interpreter",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
         "https://overpass.private.coffee/api/interpreter",
     )
     mflux_bin: str = "mflux-generate-z-image-turbo"
