@@ -2,7 +2,7 @@
 
 A query is either free text ("Address Jabal Omar Makkah") or a pinned point
 ("King Fahd Gate @ 21.4212,39.8240"). A pinned point skips the search, for places Nominatim cannot find by
-name; its city comes from a reverse lookup.
+name; its city comes from a reverse lookup. Known hard-to-find places (Haram gates) come from the gazetteer.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from niyvaru_engine.errors import NotFoundError, RemoteError
+from niyvaru_engine.geo import gazetteer
 from niyvaru_engine.geo.http import GeoHttp
 from niyvaru_engine.models import Place
 
@@ -29,7 +30,8 @@ def parse_pinned(query: str) -> tuple[str, float, float] | None:
     return match["name"].strip(), lat, lon
 
 
-def geocode(http: GeoHttp, base_url: str, query: str) -> Place:
+def geocode(http: GeoHttp, base_url: str, query: str, photon_url: str | None = None) -> Place:
+    """Resolve a place anywhere in the world: pinned point, gazetteer, Nominatim, then Photon (fuzzy)."""
     query = query.strip()
     if not query or len(query) > 300:
         raise ValueError("place query must be 1 to 300 characters")
@@ -42,6 +44,9 @@ def geocode(http: GeoHttp, base_url: str, query: str) -> Place:
         )
         address = reverse.get("address") if isinstance(reverse, dict) else None
         return Place(query=query, name=name, lon=lon, lat=lat, area=_area(address or {}))
+    known = gazetteer.lookup(query)
+    if known is not None:
+        return known
     results = http.get_json(
         f"{base_url.rstrip('/')}/search",
         params={
@@ -53,7 +58,27 @@ def geocode(http: GeoHttp, base_url: str, query: str) -> Place:
             "addressdetails": 1,
         },
     )
-    return parse_nominatim(query, results)
+    try:
+        return parse_nominatim(query, results)
+    except NotFoundError:
+        if not photon_url:
+            raise
+    photon = http.get_json(photon_url, params={"q": query, "limit": 1, "lang": "en"})
+    return parse_photon(query, photon)
+
+
+def parse_photon(query: str, data: Any) -> Place:
+    """Photon (komoot) GeoJSON: tolerant of typos and partial names, worldwide OSM data."""
+    if not isinstance(data, dict) or not isinstance(data.get("features"), list):
+        raise RemoteError("Photon returned an unexpected shape")
+    if not data["features"]:
+        raise NotFoundError(f"no place found for {query!r}; pin it as 'Name @ lat,lon'")
+    feature = data["features"][0]
+    props = feature.get("properties") or {}
+    lon, lat = feature["geometry"]["coordinates"][:2]
+    area = next((str(props[k]) for k in ("city", "town", "village", "county", "state") if props.get(k)), "")
+    name = str(props.get("name") or query).strip()
+    return Place(query=query, name=name, lon=float(lon), lat=float(lat), area=area.strip())
 
 
 def parse_nominatim(query: str, results: Any) -> Place:

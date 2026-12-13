@@ -17,6 +17,7 @@ class Settings:
     projects_dir: Path
     user_agent: str = DEFAULT_USER_AGENT
     nominatim_url: str = "https://nominatim.openstreetmap.org"
+    photon_url: str = "https://photon.komoot.io/api/"
     osrm_foot_url: str = "https://routing.openstreetmap.de/routed-foot"
     overpass_urls: tuple[str, ...] = (
         "https://overpass-api.de/api/interpreter",

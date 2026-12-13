@@ -1,0 +1,10 @@
+{
+  "_source": "OpenStreetMap via Overpass, 2026-12-13. Places Nominatim cannot find by name.",
+  "places": [
+    {"name": "King Abdul Aziz Gate", "aliases": ["gate 1", "king abdulaziz gate"], "lat": 21.4210447, "lon": 39.8258406, "area": "Makkah"},
+    {"name": "King Fahd Gate", "aliases": ["gate 79", "king fahad gate"], "lat": 21.421232, "lon": 39.8240461, "area": "Makkah"},
+    {"name": "Umrah Gate", "aliases": ["gate 40", "umra gate"], "lat": 21.4228378, "lon": 39.8245696, "area": "Makkah"},
+    {"name": "King Abdullah Gate", "aliases": ["gate 100"], "lat": 21.4253914, "lon": 39.824132, "area": "Makkah"},
+    {"name": "Masjid al-Haram", "aliases": ["haram", "the haram", "grand mosque", "kaaba", "masjid al haram"], "lat": 21.4212, "lon": 39.8240461, "area": "Makkah"}
+  ]
+}
