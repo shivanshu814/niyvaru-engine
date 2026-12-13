@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.env
+.env.*
+!.env.example
+*.hf_token
+.hf_token
+projects/
+context/media/
+context/etg/
+context/sent/*.pdf
+# Private project context: founder conversations and business details stay local.
+CLAUDE.md
+context/
+.claude/skills/founder-update/
+.claude/settings.local.json
+.DS_Store
