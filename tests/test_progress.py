@@ -4,7 +4,7 @@ import pytest
 from test_pipeline import FakeImages, FakeVideo, geo_transport
 
 from niyvaru_engine import pipeline
-from niyvaru_engine.errors import QuotaError, RenderError
+from niyvaru_engine.errors import EngineError, QuotaError, RenderError
 from niyvaru_engine.geo.http import GeoHttp, RateLimiter
 from niyvaru_engine.models import Shot
 from niyvaru_engine.progress import ProgressEvent
@@ -125,3 +125,34 @@ def test_existing_plan_reports_skipped(settings):
     rec = Recorder()
     pipeline.plan(settings, "Hotel", "Gate", http_factory=_http, progress=rec)
     assert rec.pairs() == [("route", "skipped", None), ("plan", "skipped", None)]
+
+
+def test_route_failure_is_reported(settings):
+    import httpx
+
+    def handler(request):
+        return httpx.Response(200, json=[])
+
+    def http():
+        return GeoHttp("ua", max_attempts=1, limiter=RateLimiter({}), transport=httpx.MockTransport(handler))
+
+    rec = Recorder()
+    with pytest.raises(EngineError):
+        pipeline.plan(settings, "Nowhere", "Gate", http_factory=http, progress=rec)
+    assert rec.pairs() == [("route", "started", None), ("route", "failed", None)]
+    assert rec.events[-1].message
+
+
+def test_failing_fallback_is_reported(store):
+    class BrokenStills(FakeVideo):
+        name = "stills"
+
+        def animate(self, *args, **kwargs):
+            raise RenderError("ffmpeg crashed")
+
+    pipeline.keyframes(store, FakeImages())
+    rec = Recorder()
+    with pytest.raises(RenderError):
+        pipeline.clips(store, QuotaVideo(), fallback=BrokenStills(), progress=rec)
+    assert rec.pairs()[-1] == ("clips", "failed", "01")
+    assert "stills fallback failed" in rec.events[-1].message

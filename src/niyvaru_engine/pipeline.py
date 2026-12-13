@@ -80,11 +80,15 @@ def plan(
     started = time.monotonic()
 
     make_http = http_factory or (lambda: GeoHttp(settings.user_agent, timeout_s=settings.http_timeout_s))
-    with make_http() as http:
-        origin = geocode(http, settings.nominatim_url, origin_query, settings.photon_url)
-        destination = geocode(http, settings.nominatim_url, destination_query, settings.photon_url)
-        route = walking_route(http, settings.osrm_foot_url, origin, destination)
-        landmarks = _landmarks_any_mirror(http, settings.overpass_urls, route.coords)
+    try:
+        with make_http() as http:
+            origin = geocode(http, settings.nominatim_url, origin_query, settings.photon_url)
+            destination = geocode(http, settings.nominatim_url, destination_query, settings.photon_url)
+            route = walking_route(http, settings.osrm_foot_url, origin, destination)
+            landmarks = _landmarks_any_mirror(http, settings.overpass_urls, route.coords)
+    except Exception as err:  # report it so a live page does not show the stage as still working
+        progress.emit(ProgressEvent("route", "failed", message=str(err)[:300]))
+        raise
     progress.emit(
         ProgressEvent(
             "route",
@@ -208,7 +212,12 @@ def clips(
             log.warning("%s; switching to %s for the remaining shots", err, fallback.name)
             active = fallback
             started = time.monotonic()
-            active.animate(frame, prompt, out, seconds, shot_seed(shot))
+            try:
+                active.animate(frame, prompt, out, seconds, shot_seed(shot))
+            except Exception as fallback_err:
+                message = f"{fallback.name} fallback failed: {fallback_err}"[:300]
+                progress.emit(ProgressEvent("clips", "failed", shot=shot.id, message=message))
+                raise
         except Exception as err:
             progress.emit(ProgressEvent("clips", "failed", shot=shot.id, message=str(err)[:300]))
             raise
