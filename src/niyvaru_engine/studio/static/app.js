@@ -1,342 +1,461 @@
 "use strict";
 
-// Niyvaru Studio: submits a prompt and renders the job's live event stream.
-// Every string from the server goes through textContent, never innerHTML.
+// Niyvaru Studio. Submits a prompt and renders the job's live event stream.
+// Every string from the server is set with textContent, never innerHTML.
 
-const STAGES = [
+const STEPS = [
   ["director", "Director"],
   ["route", "Route"],
-  ["plan", "Shot plan"],
-  ["keyframes", "Keyframes"],
+  ["plan", "Storyboard"],
+  ["keyframes", "Images"],
   ["clips", "Clips"],
   ["compose", "Final cut"],
 ];
 const EXAMPLES = [
-  "Walk from Address Jabal Omar in Makkah to King Fahd Gate at golden hour, pilgrims in white ihram",
+  "From Address Jabal Omar in Makkah to King Fahd Gate at golden hour, pilgrims in white ihram",
   "Eiffel Tower to the Louvre on a misty morning",
   "Shibuya Crossing to Meiji Shrine in Tokyo at dusk",
-  "Gamla stan to Skansen in Stockholm, winter afternoon",
+  "Gamla stan to Skansen in Stockholm on a snowy afternoon",
 ];
+// Typical durations on this setup, used for the ETA until real timings arrive.
+const TYPICAL_S = { keyframes: 175, clips: { wan: 75, ltx: 45, stills: 4 }, compose: 10 };
+const FINISHED = new Set(["done", "skipped", "fallback"]);
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
-  if (text !== undefined) node.textContent = text;
+  if (text !== undefined && text !== null) node.textContent = text;
   return node;
 };
 const fmt = (s) => {
   if (s === null || s === undefined || !Number.isFinite(s)) return "";
   s = Math.max(0, Math.round(s));
-  const m = Math.floor(s / 60);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h) return `${h}h ${String(m).padStart(2, "0")}m`;
   return m ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
 };
 const nowS = () => Date.now() / 1000;
-
-let current = null; // { id, job, stream, state }
-
-function freshState() {
-  return {
-    stages: Object.fromEntries(STAGES.map(([k]) => [k, { status: "waiting", startedAt: null, elapsed: null, note: "" }])),
-    shots: new Map(), // id -> { label, prompt, key: {...}, clip: {...} }
-    shotOrder: [],
-    jobStartedAt: null,
-    jobEndedAt: null,
-    jobStatus: "queued",
-    output: null,
-    error: "",
-  };
-}
-
-// ---- API ----
-
-async function api(path, options) {
+const api = async (path, options) => {
   const res = await fetch(path, options);
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.title || `HTTP ${res.status}`);
+  if (!res.ok) throw new Error(body.title || `Request failed (${res.status})`);
   return body;
-}
+};
 const fileUrl = (jobId, path) =>
   `/api/jobs/${encodeURIComponent(jobId)}/files/${path.split("/").map(encodeURIComponent).join("/")}`;
 
-// ---- job list ----
+let current = null;
 
-async function refreshJobs() {
-  let jobs = [];
+function newState(job) {
+  return {
+    job,
+    steps: Object.fromEntries(STEPS.map(([k]) => [k, { status: "waiting", startedAt: null, elapsed: null, note: "" }])),
+    shots: new Map(),
+    projectLoaded: false,
+    jobStartedAt: null,
+    jobEndedAt: null,
+    status: job.status,
+    output: job.output,
+    error: job.error,
+    focus: null, // shot id the person clicked, or null to follow the live work
+    latest: null, // { shot, kind } of the newest finished artifact
+    active: null, // { shot, kind, startedAt } currently rendering
+  };
+}
+
+function shot(st, id) {
+  if (!st.shots.has(id)) st.shots.set(id, { id, label: `Shot ${id}`, prompt: "", key: {}, clip: {} });
+  return st.shots.get(id);
+}
+const orderedShots = (st) => [...st.shots.values()].sort((a, b) => a.id.localeCompare(b.id));
+
+// ---------- recent videos ----------
+
+let recentRequest = 0;
+async function refreshRecent() {
+  const ticket = ++recentRequest;
+  let jobs;
   try {
     jobs = await api("/api/jobs");
   } catch {
     return;
   }
-  const list = $("jobs");
-  list.replaceChildren();
-  $("noJobs").hidden = jobs.length > 0;
-  for (const job of jobs) {
-    const li = el("li");
-    const btn = el("button");
-    btn.type = "button";
-    if (current && current.id === job.id) btn.classList.add("active");
-    btn.append(el("span", "name", job.title || job.prompt), el("span", `pill s-${job.status}`, job.status));
-    btn.addEventListener("click", () => openJob(job.id));
-    li.append(btn);
-    list.append(li);
+  if (ticket !== recentRequest) return; // a newer refresh is on its way
+  const grid = $("recent");
+  grid.replaceChildren();
+  const others = jobs.filter((j) => !current || j.id !== current.state.job.id);
+  $("recentWrap").hidden = others.length === 0;
+  for (const job of others.slice(0, 12)) {
+    const card = el("button", "recent-card");
+    card.type = "button";
+    const thumb = el("div", "thumb");
+    if (job.slug) {
+      const img = el("img");
+      img.alt = "";
+      img.loading = "lazy";
+      img.src = fileUrl(job.id, "keyframes/01.png");
+      img.addEventListener("error", () => img.remove());
+      thumb.append(img);
+    }
+    const meta = el("div", "meta");
+    meta.append(el("b", "", job.title || job.prompt), el("span", `chip ${job.status}`, job.status));
+    card.append(thumb, meta);
+    card.addEventListener("click", () => openJob(job.id));
+    grid.append(card);
   }
 }
 
-// ---- open a job and follow its events ----
+// ---------- open and follow a job ----------
 
-function openJob(id) {
+async function openJob(id) {
   if (current && current.stream) current.stream.close();
-  current = { id, state: freshState(), stream: null };
-  $("empty").hidden = true;
-  $("detail").hidden = false;
+  let job;
+  try {
+    job = await api(`/api/jobs/${encodeURIComponent(id)}`);
+  } catch (err) {
+    showFormError(String(err.message || err));
+    return;
+  }
+  current = { stream: null, state: newState(job) };
+  document.body.classList.add("has-job");
+  $("job").hidden = false;
   $("log").replaceChildren();
-  $("shots").replaceChildren();
-  $("finalCard").hidden = true;
+  $("board").replaceChildren();
   $("jobError").hidden = true;
-  $("title").textContent = "Loading";
-  $("prompt-echo").textContent = "";
+  $("facts").hidden = true;
+  $("finalActions").hidden = true;
+  $("title").textContent = job.title || "Reading your prompt";
+  $("promptEcho").textContent = job.prompt;
+  $("eyebrow").textContent = `${modelName(job.video_model)} video`;
   history.replaceState(null, "", `#${id}`);
-  renderStages();
+  renderAll();
+  refreshRecent();
+  if (job.slug) loadProject();
 
-  api(`/api/jobs/${encodeURIComponent(id)}`).then((job) => {
-    if (!current || current.id !== id) return;
-    current.job = job;
-    $("title").textContent = job.title || "Reading the prompt";
-    $("prompt-echo").textContent = job.prompt;
-    const stream = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events`);
-    current.stream = stream;
-    stream.addEventListener("progress", (msg) => {
-      if (!current || current.id !== id) return;
-      onEvent(JSON.parse(msg.data));
-    });
-    stream.addEventListener("end", () => {
-      stream.close();
-      refreshJobs();
-    });
-  }).catch((err) => {
-    $("title").textContent = "Job not found";
-    $("prompt-echo").textContent = String(err.message || err);
+  const stream = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events`);
+  current.stream = stream;
+  stream.addEventListener("progress", (msg) => {
+    if (current && current.state.job.id === id) onEvent(JSON.parse(msg.data));
   });
-  refreshJobs();
+  stream.addEventListener("end", () => {
+    stream.close();
+    refreshRecent();
+  });
 }
+
+const modelName = (m) => ({ wan: "Wan 2.2", ltx: "LTX", stills: "Stills" })[m] || m;
 
 function onEvent(ev) {
   const st = current.state;
   appendLog(ev);
-
   if (ev.stage === "job") {
-    if (ev.status === "started") st.jobStartedAt = ev.ts;
-    if (ev.status === "done" || ev.status === "failed") {
-      st.jobEndedAt = ev.ts;
-      st.jobStatus = ev.status;
-      if (ev.status === "done") st.output = ev.artifact;
-      if (ev.status === "failed") st.error = ev.message;
-      refreshJobs();
-      refreshTitle();
-    } else {
-      st.jobStatus = ev.status === "started" ? "running" : ev.status;
-    }
-    renderHead();
-    renderFinal();
-    return;
-  }
-
-  const stage = st.stages[ev.stage];
-  if (ev.shot) {
-    onShotEvent(ev);
-  } else if (stage) {
     if (ev.status === "started") {
-      stage.status = "started";
-      stage.startedAt = ev.ts;
-      stage.elapsed = null;
-    } else {
-      stage.status = ev.status;
-      stage.elapsed = ev.elapsed_s;
+      st.jobStartedAt = ev.ts;
+      st.status = "running";
+    } else if (ev.status === "done" || ev.status === "failed") {
+      st.jobEndedAt = ev.ts;
+      st.status = ev.status;
+      if (ev.status === "done") st.output = ev.artifact;
+      else st.error = ev.message;
+      st.active = null;
+      refreshJob();
+      refreshRecent();
     }
-    if (ev.message) stage.note = ev.message;
-    if (ev.stage === "plan" && (ev.status === "done" || ev.status === "skipped")) loadShots();
-    if (ev.stage === "director" && ev.status === "done") refreshTitle();
+  } else if (ev.shot) {
+    onShotEvent(ev);
+  } else if (st.steps[ev.stage]) {
+    const step = st.steps[ev.stage];
+    step.status = ev.status;
+    if (ev.status === "started") {
+      step.startedAt = ev.ts;
+      step.elapsed = null;
+      st.active = { stage: ev.stage, startedAt: ev.ts, message: ev.message };
+    } else {
+      step.elapsed = ev.elapsed_s;
+    }
+    if (ev.message) step.note = ev.message;
+    if (ev.stage === "director" && ev.status === "done") refreshJob();
+    if (ev.stage === "plan" && FINISHED.has(ev.status)) loadProject();
   }
-  renderStages();
+  renderAll();
 }
 
 function onShotEvent(ev) {
   const st = current.state;
-  if (!st.shots.has(ev.shot)) {
-    st.shots.set(ev.shot, { label: `Shot ${ev.shot}`, prompt: "", key: {}, clip: {} });
-    st.shotOrder.push(ev.shot);
-  }
-  const slot = ev.stage === "keyframes" ? st.shots.get(ev.shot).key : st.shots.get(ev.shot).clip;
+  const s = shot(st, ev.shot);
+  const kind = ev.stage === "keyframes" ? "key" : "clip";
+  const slot = s[kind];
   slot.status = ev.status;
   if (ev.status === "started") {
     slot.startedAt = ev.ts;
-    slot.note = ev.message;
+    st.active = { shot: ev.shot, kind, startedAt: ev.ts };
   } else {
     slot.elapsed = ev.elapsed_s;
     if (ev.artifact) slot.artifact = ev.artifact;
     if (ev.message) slot.note = ev.message;
+    if (FINISHED.has(ev.status) && slot.artifact) st.latest = { shot: ev.shot, kind };
+    if (st.active && st.active.shot === ev.shot && st.active.kind === kind) st.active = null;
   }
-  // The stage card summarises its shots.
-  const stage = st.stages[ev.stage];
-  if (stage.startedAt === null) stage.startedAt = ev.ts;
-  const slots = st.shotOrder.map((id) => (ev.stage === "keyframes" ? st.shots.get(id).key : st.shots.get(id).clip));
-  const finished = slots.filter((s) => ["done", "skipped", "fallback"].includes(s.status)).length;
-  const total = Math.max(st.shotOrder.length, finished);
-  stage.note = `${finished} of ${total}`;
-  if (ev.status === "failed") stage.status = "failed";
-  else if (finished === total && total > 0) {
-    stage.status = slots.some((s) => s.status === "fallback") ? "fallback" : "done";
-    stage.elapsed = ev.ts - stage.startedAt;
-  } else stage.status = "started";
-  renderShot(ev.shot);
+  const step = st.steps[ev.stage];
+  if (step.startedAt === null) step.startedAt = ev.ts;
+  const slots = orderedShots(st).map((x) => x[kind]);
+  const finished = slots.filter((x) => FINISHED.has(x.status)).length;
+  step.note = `${finished} of ${slots.length}`;
+  if (ev.status === "failed") step.status = "failed";
+  else if (st.projectLoaded && finished === slots.length) {
+    step.status = slots.some((x) => x.status === "fallback") ? "fallback" : "done";
+    step.elapsed = ev.ts - step.startedAt;
+  } else step.status = "started";
 }
 
-async function refreshTitle() {
+async function refreshJob() {
+  const id = current.state.job.id;
   try {
-    const job = await api(`/api/jobs/${encodeURIComponent(current.id)}`);
+    const job = await api(`/api/jobs/${encodeURIComponent(id)}`);
+    if (!current || current.state.job.id !== id) return;
+    current.state.job = job;
     if (job.title) $("title").textContent = job.title;
-    current.job = job;
+    if (job.slug && !current.state.projectLoaded) loadProject();
   } catch {
-    /* keep the old title */
+    /* keep what is shown */
   }
 }
 
-async function loadShots() {
-  const id = current.id;
-  await refreshTitle();
+async function loadProject(attempt = 0) {
+  const st = current.state;
+  const id = st.job.id;
+  if (!st.job.slug) {
+    await refreshJob();
+    if (!current.state.job.slug) return;
+  }
   let project;
   try {
     project = await api(fileUrl(id, "project.json"));
   } catch {
+    if (attempt < 5) setTimeout(() => current && current.state.job.id === id && loadProject(attempt + 1), 1500);
     return;
   }
-  if (!current || current.id !== id) return;
-  const st = current.state;
-  for (const shot of project.shots) {
-    if (!st.shots.has(shot.id)) {
-      st.shots.set(shot.id, { label: shot.label, prompt: shot.image_prompt, key: {}, clip: {} });
-      st.shotOrder.push(shot.id);
-    } else {
-      Object.assign(st.shots.get(shot.id), { label: shot.label, prompt: shot.image_prompt });
-    }
+  if (!current || current.state.job.id !== id) return;
+  for (const p of project.shots) Object.assign(shot(st, p.id), { label: p.label, prompt: p.image_prompt });
+  st.projectLoaded = true;
+  st.route = project.route;
+  $("facts").hidden = false;
+  $("fFrom").textContent = project.origin.name;
+  $("fTo").textContent = project.destination.name;
+  const km = project.route.distance_m >= 1000 ? `${(project.route.distance_m / 1000).toFixed(1)} km` : `${Math.round(project.route.distance_m)} m`;
+  $("fWalk").textContent = `${km}, about ${Math.max(1, Math.round(project.route.duration_s / 60))} min`;
+  $("fShots").textContent = String(project.shots.length);
+  for (const [kind, stage] of [["key", "keyframes"], ["clip", "clips"]]) {
+    const step = st.steps[stage];
+    if (step.status === "waiting") continue;
+    const slots = orderedShots(st).map((x) => x[kind]);
+    const finished = slots.filter((x) => FINISHED.has(x.status)).length;
+    step.note = `${finished} of ${slots.length}`;
   }
-  st.shotOrder.sort();
-  $("shotCount").textContent = `(${st.shotOrder.length}, ${Math.round(project.route.distance_m)} m walk)`;
-  for (const sid of st.shotOrder) renderShot(sid);
+  renderAll();
 }
 
-// ---- rendering ----
+// ---------- rendering ----------
+
+function renderAll() {
+  renderHead();
+  renderSteps();
+  renderScreen();
+  renderBoard();
+}
 
 function renderHead() {
   const st = current.state;
-  const pill = $("status");
-  pill.className = `pill s-${st.jobStatus}`;
-  pill.textContent = st.jobStatus;
+  const chip = $("status");
+  chip.className = `chip ${st.status}`;
+  chip.textContent = { queued: "In queue", running: "Making", done: "Ready", failed: "Stopped" }[st.status] || st.status;
+  const banner = $("jobError");
+  banner.hidden = !st.error;
+  banner.textContent = st.error ? `Stopped: ${st.error}` : "";
   tick();
-  if (st.error) {
-    $("jobError").hidden = false;
-    $("jobError").textContent = st.error;
-  }
 }
 
-function renderStages() {
-  const list = $("stages");
+function renderSteps() {
+  const st = current.state;
+  const list = $("steps");
   list.replaceChildren();
-  for (const [key, name] of STAGES) {
-    const stage = current.state.stages[key];
-    const li = el("li", `s-${stage.status}`);
-    li.dataset.stage = key;
-    const label = { waiting: "waiting", started: "working", done: "done", skipped: "kept", failed: "failed", fallback: "fallback" }[stage.status] || stage.status;
-    li.append(el("div", "name", name), el("div", `state s-${stage.status}`, label));
-    const meta = el("div", "meta", stage.note);
-    const time = el("div", "meta timer-cell");
-    if (stage.status === "started" && stage.startedAt) time.dataset.since = stage.startedAt;
-    else time.textContent = fmt(stage.elapsed);
-    li.append(meta, time);
+  for (const [key, name] of STEPS) {
+    const step = st.steps[key];
+    const li = el("li", step.status);
+    li.append(el("span", "name", name));
+    const sub = el("span", "sub");
+    if (step.status === "started") {
+      sub.dataset.since = step.startedAt;
+      if (step.note && /of/.test(step.note)) sub.dataset.prefix = `${step.note}, `;
+    } else if (step.status === "waiting") {
+      sub.textContent = "";
+    } else {
+      const label = step.status === "fallback" ? "stills fallback" : step.status === "skipped" ? "kept" : fmt(step.elapsed);
+      sub.textContent = step.note && /of/.test(step.note) && step.status !== "failed" ? label : label || step.status;
+    }
+    li.title = step.note || "";
+    li.append(sub);
     list.append(li);
   }
-  $("shotsWaiting").hidden = current.state.shotOrder.length > 0;
 }
 
-function placeholder(slot, what) {
-  const p = el("div", "placeholder");
+function renderScreen() {
+  const st = current.state;
+  const img = $("screenImg");
+  const vid = $("screenVideo");
+  const fin = $("finalVideo");
+  const empty = $("screenEmpty");
+  const caption = $("screenCaption");
+  let showImg = null;
+  let showVid = null;
+  let captionTitle = "";
+  let captionSub = "";
+
+  if (st.focus === null && st.status === "done" && st.output) {
+    const url = fileUrl(st.job.id, st.output);
+    if (fin.getAttribute("src") !== url) fin.src = url;
+    fin.hidden = false;
+    img.hidden = vid.hidden = empty.hidden = caption.hidden = true;
+    $("finalActions").hidden = false;
+    $("download").href = url;
+    $("finalNote").textContent = `Made in ${fmt(st.jobEndedAt - st.jobStartedAt)}. Scenery is AI-generated; the route is real.`;
+    return;
+  }
+  fin.hidden = true;
+  if (!fin.paused) fin.pause();
+  $("finalActions").hidden = !(st.status === "done" && st.output);
+
+  const pick = st.focus !== null ? { shot: st.focus } : st.latest;
+  if (pick) {
+    const s = st.shots.get(pick.shot);
+    if (s) {
+      if (s.clip.artifact && FINISHED.has(s.clip.status) && pick.kind !== "key") showVid = fileUrl(st.job.id, s.clip.artifact);
+      else if (s.key.artifact && FINISHED.has(s.key.status)) showImg = fileUrl(st.job.id, s.key.artifact);
+      captionTitle = `${s.id}  ${s.label}`;
+    }
+  }
+  if (st.active && st.active.shot) {
+    const a = st.shots.get(st.active.shot);
+    captionSub = `Now ${st.active.kind === "key" ? "painting" : "animating"} shot ${st.active.shot}${a ? `, ${a.label}` : ""}`;
+  } else if (st.active && st.active.stage) {
+    captionSub = { director: "The director is reading", route: "Finding the real route", plan: "Writing the storyboard", compose: "Cutting the final video" }[st.active.stage] || "";
+  }
+
+  if (showVid) {
+    if (vid.getAttribute("src") !== showVid) vid.src = showVid;
+    vid.hidden = false;
+    img.hidden = true;
+  } else if (showImg) {
+    if (img.getAttribute("src") !== showImg) img.src = showImg;
+    img.hidden = false;
+    vid.hidden = true;
+  } else {
+    img.hidden = vid.hidden = true;
+  }
+  const hasPicture = Boolean(showVid || showImg);
+  empty.hidden = hasPicture;
+  $("screenMsg").textContent =
+    st.status === "failed" ? "Stopped" : st.status === "queued" ? "Waiting for the previous video to finish" : captionSub || "Getting ready";
+  caption.hidden = !hasPicture;
+  caption.replaceChildren();
+  if (hasPicture) {
+    const left = el("div");
+    left.append(el("b", "", captionTitle), el("span", "", showVid ? "Clip" : "Image"));
+    caption.append(left, el("span", "", captionSub));
+  }
+}
+
+function renderBoard() {
+  const st = current.state;
+  const board = $("board");
+  const shots = orderedShots(st);
+  $("boardEmpty").hidden = shots.length > 0;
+  const existing = new Map([...board.children].map((c) => [c.dataset.id, c]));
+  for (const s of shots) {
+    let card = existing.get(s.id);
+    const signature = JSON.stringify([s.label, s.key.status, s.key.artifact, s.clip.status, s.clip.artifact, st.focus === s.id]);
+    if (card && card.dataset.sig === signature) continue;
+    const fresh = buildFrame(s, st);
+    fresh.dataset.sig = signature;
+    if (card) card.replaceWith(fresh);
+    else board.append(fresh);
+  }
+}
+
+function buildFrame(s, st) {
+  const card = el("article", `frame${st.focus === s.id ? " selected" : ""}`);
+  card.dataset.id = s.id;
+  card.tabIndex = 0;
+  card.title = s.prompt;
+  const pickThis = () => {
+    st.focus = st.focus === s.id ? null : s.id;
+    renderScreen();
+    renderBoard();
+    $("screen").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+  card.addEventListener("click", pickThis);
+  card.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), pickThis()));
+
+  const thumb = el("div", "thumb");
+  if (s.clip.artifact && FINISHED.has(s.clip.status)) {
+    const v = el("video");
+    v.src = fileUrl(st.job.id, s.clip.artifact);
+    v.muted = v.loop = v.autoplay = v.playsInline = true;
+    thumb.append(v);
+  } else if (s.key.artifact && FINISHED.has(s.key.status)) {
+    const img = el("img");
+    img.alt = s.label;
+    img.src = fileUrl(st.job.id, s.key.artifact);
+    thumb.append(img);
+    if (s.clip.status === "started") thumb.append(waiting(s.clip, "Animating"));
+  } else {
+    thumb.append(waiting(s.key, "Painting"));
+  }
+  thumb.append(el("span", "num", s.id));
+
+  const body = el("div", "frame-body");
+  const title = el("div", "frame-title");
+  const state = s.clip.status || s.key.status || "queued";
+  const label = { started: "working", done: "done", skipped: "done", fallback: "stills", failed: "failed", queued: "waiting" }[state] || state;
+  title.append(el("b", "", s.label), el("span", `chip ${state}`, label));
+  const times = el("div", "frame-times");
+  times.append(timing("Image", s.key), timing("Clip", s.clip));
+  body.append(title, times);
+  if (s.clip.status === "fallback") body.append(el("div", "frame-note", "Free GPU quota used up, made with a slow push-in"));
+  if (s.key.status === "failed" || s.clip.status === "failed") body.append(el("div", "frame-note error", s.key.note || s.clip.note || "failed"));
+  card.append(thumb, body);
+  return card;
+}
+
+function waiting(slot, verb) {
+  const box = el("div", "wait");
   if (slot.status === "started") {
-    p.classList.add("busy");
+    box.classList.add("busy");
     const t = el("span");
     t.dataset.since = slot.startedAt;
-    t.dataset.prefix = `${what} `;
-    p.append(t);
+    t.dataset.prefix = `${verb}  `;
+    box.append(t);
   } else if (slot.status === "failed") {
-    p.classList.add("error");
-    p.textContent = slot.note || "failed";
+    box.textContent = "Failed";
   } else {
-    p.textContent = `${what}: waiting`;
+    box.textContent = "Waiting";
   }
-  return p;
+  return box;
 }
 
-function renderShot(sid) {
-  const shot = current.state.shots.get(sid);
-  let card = document.querySelector(`.shot[data-id="${CSS.escape(sid)}"]`);
-  if (!card) {
-    card = el("article", "shot");
-    card.dataset.id = sid;
-    const grid = $("shots");
-    const after = [...grid.children].find((c) => c.dataset.id > sid);
-    grid.insertBefore(card, after || null);
-  }
-  card.replaceChildren();
-
-  const label = el("div", "label");
-  label.append(el("b", "", `${sid}  ${shot.label}`));
-  const badge = shot.clip.status === "fallback" ? "stills fallback" : shot.clip.status || shot.key.status || "waiting";
-  label.append(el("span", `pill s-${shot.clip.status || shot.key.status || "queued"}`, badge));
-  card.append(label);
-
-  const media = el("div", "media");
-  if (shot.clip.artifact && ["done", "fallback", "skipped"].includes(shot.clip.status)) {
-    const v = el("video");
-    v.src = fileUrl(current.id, shot.clip.artifact);
-    v.muted = true;
-    v.loop = true;
-    v.autoplay = true;
-    v.playsInline = true;
-    if (shot.key.artifact) v.poster = fileUrl(current.id, shot.key.artifact);
-    media.append(v);
-  } else if (shot.key.artifact && ["done", "skipped"].includes(shot.key.status)) {
-    const img = el("img");
-    img.alt = shot.label;
-    img.src = fileUrl(current.id, shot.key.artifact);
-    media.append(img);
-    if (shot.clip.status === "started" || shot.clip.status === "failed") media.append(placeholder(shot.clip, "animating"));
+function timing(name, slot) {
+  const span = el("span");
+  if (slot.status === "started") {
+    span.dataset.since = slot.startedAt;
+    span.dataset.prefix = `${name} `;
+  } else if (slot.elapsed !== undefined && slot.elapsed !== null) {
+    span.textContent = `${name} ${fmt(slot.elapsed)}`;
   } else {
-    media.append(placeholder(shot.key, "rendering image"));
+    span.textContent = `${name} -`;
   }
-  card.append(media);
-
-  const tabs = el("div", "tabs");
-  tabs.append(
-    el("span", "", `Image ${shot.key.elapsed !== undefined ? fmt(shot.key.elapsed) : shot.key.status === "started" ? "..." : "-"}`),
-    el("span", "", `Clip ${shot.clip.elapsed !== undefined ? fmt(shot.clip.elapsed) : shot.clip.status === "started" ? "..." : "-"}`),
-  );
-  card.append(tabs);
-
-  if (shot.prompt) {
-    const details = el("details", "prompt-text");
-    details.append(el("summary", "", "Prompt"), el("div", "", shot.prompt));
-    card.append(details);
-  }
-  if (shot.clip.status === "fallback" && shot.clip.note) card.append(el("div", "prompt-text", shot.clip.note));
-}
-
-function renderFinal() {
-  const st = current.state;
-  if (!st.output) return;
-  const url = fileUrl(current.id, st.output);
-  $("finalCard").hidden = false;
-  if ($("final").getAttribute("src") !== url) $("final").src = url;
-  $("download").href = url;
+  return span;
 }
 
 function appendLog(ev) {
@@ -344,70 +463,105 @@ function appendLog(ev) {
   const time = new Date(ev.ts * 1000).toLocaleTimeString([], { hour12: false });
   const what = [ev.shot ? `shot ${ev.shot}` : "", ev.message || "", ev.elapsed_s != null ? `(${fmt(ev.elapsed_s)})` : ""]
     .filter(Boolean)
-    .join(" ");
-  li.append(el("span", "t", time), el("span", "", ev.stage), el("span", `s-${ev.status}`, ev.status), el("span", "", what));
+    .join("  ");
+  li.append(el("span", "t", time), el("span", "", ev.stage), el("span", ev.status, ev.status), el("span", "", what));
   const log = $("log");
   const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
   log.append(li);
   if (atBottom) log.scrollTop = log.scrollHeight;
+  $("logCount").textContent = `${log.children.length} events`;
 }
 
-// Live timers: one interval updates every element that carries a start time.
+// ETA from real timings where available, typical ones otherwise.
+function eta(st) {
+  if (st.status !== "running" || !st.projectLoaded) return null;
+  const shots = orderedShots(st);
+  const avg = (kind, fallback) => {
+    const done = shots.map((s) => s[kind]).filter((x) => x.status === "done" && x.elapsed);
+    return done.length ? done.reduce((a, x) => a + x.elapsed, 0) / done.length : fallback;
+  };
+  const keyAvg = avg("key", TYPICAL_S.keyframes);
+  const clipAvg = avg("clip", TYPICAL_S.clips[st.job.video_model] || 60);
+  let left = 0;
+  for (const s of shots) {
+    if (!FINISHED.has(s.key.status)) left += s.key.status === "started" ? Math.max(5, keyAvg - (nowS() - s.key.startedAt)) : keyAvg;
+    if (!FINISHED.has(s.clip.status)) left += s.clip.status === "started" ? Math.max(3, clipAvg - (nowS() - s.clip.startedAt)) : clipAvg;
+  }
+  if (!FINISHED.has(st.steps.compose.status)) left += TYPICAL_S.compose;
+  return left;
+}
+
 function tick() {
   if (!current) return;
   const st = current.state;
   const total = st.jobStartedAt ? (st.jobEndedAt || nowS()) - st.jobStartedAt : null;
   $("total").textContent = total === null ? "" : fmt(total);
+  const left = eta(st);
+  $("eta").textContent = left === null ? (st.status === "queued" ? "waiting in line" : "") : `about ${fmt(left)} left`;
   for (const node of document.querySelectorAll("[data-since]")) {
     node.textContent = `${node.dataset.prefix || ""}${fmt(nowS() - Number(node.dataset.since))}`;
   }
 }
 setInterval(tick, 1000);
 
-// ---- composer ----
+// ---------- composer ----------
+
+function showFormError(text) {
+  $("formError").textContent = text;
+  $("formError").hidden = !text;
+}
 
 function setupComposer() {
-  const examples = $("examples");
   for (const text of EXAMPLES) {
-    const b = el("button", "", text.length > 38 ? `${text.slice(0, 36)}...` : text);
+    const b = el("button", "", text.length > 46 ? `${text.slice(0, 44).trim()}...` : text);
     b.type = "button";
     b.title = text;
     b.addEventListener("click", () => {
       $("prompt").value = text;
       $("prompt").focus();
     });
-    examples.append(b);
+    $("examples").append(b);
   }
-
+  $("prompt").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("composer").requestSubmit();
+    }
+  });
   $("composer").addEventListener("submit", async (e) => {
     e.preventDefault();
     const prompt = $("prompt").value.trim();
-    const error = $("formError");
-    error.hidden = true;
-    if (prompt.length < 3) {
-      error.textContent = "Describe the walk in a few words.";
-      error.hidden = false;
-      return;
-    }
+    showFormError("");
+    if (prompt.length < 3) return showFormError("Describe the walk in a few words.");
     $("go").disabled = true;
     try {
+      const model = document.querySelector('input[name="model"]:checked').value;
       const job = await api("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt, video_model: $("model").value }),
+        body: JSON.stringify({ prompt, video_model: model }),
       });
-      openJob(job.id);
+      $("prompt").value = "";
+      await openJob(job.id);
     } catch (err) {
-      error.textContent = String(err.message || err);
-      error.hidden = false;
+      showFormError(String(err.message || err));
     } finally {
       $("go").disabled = false;
     }
   });
+  $("home").addEventListener("click", (e) => {
+    e.preventDefault();
+    if (current && current.stream) current.stream.close();
+    current = null;
+    document.body.classList.remove("has-job");
+    $("job").hidden = true;
+    history.replaceState(null, "", "/");
+    refreshRecent();
+  });
 }
 
 setupComposer();
-refreshJobs();
+refreshRecent();
 const fromHash = location.hash.slice(1);
 if (/^[0-9a-f]{12}$/.test(fromHash)) openJob(fromHash);
-setInterval(refreshJobs, 10000);
+setInterval(refreshRecent, 15000);

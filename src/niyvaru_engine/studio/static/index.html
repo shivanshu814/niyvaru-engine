@@ -8,75 +8,84 @@
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <header class="top">
-    <div class="brand">Niyvaru <span>Studio</span></div>
-    <div class="note">Real route from OpenStreetMap. Scenery is AI-generated.</div>
+  <header class="bar">
+    <a class="brand" href="/" id="home">Niyvaru <em>Studio</em></a>
+    <span class="credit">Routes and names from OpenStreetMap. Scenery is AI-generated.</span>
   </header>
 
-  <main class="layout">
-    <aside class="side">
-      <form id="composer" class="card composer" autocomplete="off">
-        <label for="prompt">Describe the walk</label>
-        <textarea id="prompt" maxlength="1000" rows="4" required
-          placeholder="Walk from Address Jabal Omar in Makkah to King Fahd Gate at golden hour, pilgrims in white ihram"></textarea>
-        <div class="examples" id="examples"></div>
-        <div class="row">
-          <select id="model" aria-label="Video model">
-            <option value="wan">Wan 2.2 (free GPU, best motion)</option>
-            <option value="ltx">LTX-Video (free GPU, faster)</option>
-            <option value="stills">Stills (free, on this Mac)</option>
-          </select>
+  <main>
+    <section class="composer" id="composer-wrap">
+      <h1 class="ask" id="ask">Where should we walk?</h1>
+      <form id="composer" autocomplete="off">
+        <div class="input">
+          <textarea id="prompt" maxlength="1000" rows="2" required
+            placeholder="From Address Jabal Omar in Makkah to King Fahd Gate at golden hour"></textarea>
           <button id="go" type="submit">Make video</button>
+        </div>
+        <div class="options">
+          <div class="segmented" role="radiogroup" aria-label="Video model" id="models">
+            <label><input type="radio" name="model" value="wan" checked><span>Wan 2.2<small>best motion</small></span></label>
+            <label><input type="radio" name="model" value="ltx"><span>LTX<small>faster</small></span></label>
+            <label><input type="radio" name="model" value="stills"><span>Stills<small>free, local</small></span></label>
+          </div>
+          <div class="examples" id="examples"></div>
         </div>
         <p id="formError" class="error" hidden></p>
       </form>
-
-      <section class="card">
-        <h2>Videos</h2>
-        <ul id="jobs" class="jobs"></ul>
-        <p id="noJobs" class="muted">Nothing yet. Describe a walk above.</p>
-      </section>
-    </aside>
-
-    <section class="stage-area" id="detail" hidden>
-      <div class="card head">
-        <div>
-          <h1 id="title"></h1>
-          <p id="prompt-echo" class="muted"></p>
-        </div>
-        <div class="head-right">
-          <span id="status" class="pill"></span>
-          <span id="total" class="timer"></span>
-        </div>
-      </div>
-
-      <ol class="stages" id="stages"></ol>
-      <p id="jobError" class="error card" hidden></p>
-
-      <section class="card" id="finalCard" hidden>
-        <h2>Final video</h2>
-        <video id="final" controls playsinline></video>
-        <a id="download" class="button-link" download>Download MP4</a>
-      </section>
-
-      <section class="card">
-        <h2>Shots <span id="shotCount" class="muted"></span></h2>
-        <div id="shots" class="shots"></div>
-        <p id="shotsWaiting" class="muted">Shots appear once the route is planned.</p>
-      </section>
-
-      <section class="card">
-        <h2>Live log</h2>
-        <ol id="log" class="log"></ol>
-      </section>
     </section>
 
-    <section class="stage-area empty" id="empty">
-      <div class="card hero">
-        <h1>Type a walk, watch it being made</h1>
-        <p>Any two real places in the world. The route, names and distances come from map data; the director
-          writes the scene; images render on this Mac and clips on a free GPU. Every step shows here live.</p>
+    <section class="job" id="job" hidden>
+      <div class="job-head">
+        <div class="titles">
+          <p class="eyebrow" id="eyebrow">Video</p>
+          <h2 id="title"></h2>
+          <p class="prompt-echo" id="promptEcho"></p>
+        </div>
+        <div class="clock">
+          <span class="chip" id="status"></span>
+          <span class="elapsed" id="total">0s</span>
+          <span class="eta" id="eta"></span>
+        </div>
       </div>
+
+      <dl class="facts" id="facts" hidden>
+        <div><dt>From</dt><dd id="fFrom"></dd></div>
+        <div><dt>To</dt><dd id="fTo"></dd></div>
+        <div><dt>Walk</dt><dd id="fWalk"></dd></div>
+        <div><dt>Shots</dt><dd id="fShots"></dd></div>
+      </dl>
+
+      <ol class="steps" id="steps"></ol>
+      <p class="error banner" id="jobError" hidden></p>
+
+      <div class="screen" id="screen">
+        <div class="screen-empty" id="screenEmpty">
+          <span class="pulse"></span>
+          <span id="screenMsg">Getting ready</span>
+        </div>
+        <img id="screenImg" alt="" hidden>
+        <video id="screenVideo" muted loop playsinline autoplay hidden></video>
+        <video id="finalVideo" controls playsinline hidden></video>
+        <div class="screen-caption" id="screenCaption" hidden></div>
+      </div>
+      <div class="final-actions" id="finalActions" hidden>
+        <a id="download" class="button" download>Download MP4</a>
+        <span class="muted" id="finalNote"></span>
+      </div>
+
+      <h3 class="section">Storyboard</h3>
+      <div class="board" id="board"></div>
+      <p class="muted" id="boardEmpty">The storyboard appears once the route is planned.</p>
+
+      <details class="log-wrap">
+        <summary>Live log <span class="muted" id="logCount"></span></summary>
+        <ol class="log" id="log"></ol>
+      </details>
+    </section>
+
+    <section class="recent" id="recentWrap" hidden>
+      <h3 class="section">Recent videos</h3>
+      <div class="recent-grid" id="recent"></div>
     </section>
   </main>
 </body>
