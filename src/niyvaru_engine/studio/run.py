@@ -25,9 +25,11 @@ MAX_SLUG_BASE = 48
 
 @dataclass(frozen=True)
 class Backends:
+    """Factories for one job. `token` is the person's Hugging Face token ("" when the host's own is used)."""
+
     director: Callable[[], Director | None]
-    image: Callable[[], ImageBackend]
-    video: Callable[[str], VideoBackend]
+    image: Callable[[str], ImageBackend]
+    video: Callable[[str, str], VideoBackend]  # (model, token)
     stills: Callable[[], VideoBackend]
 
 
@@ -99,8 +101,9 @@ def make_runner(settings: Settings, backends: Backends) -> Callable[[JobContext]
             if director is not None:
                 director.close()
 
-        pipeline.keyframes(store, backends.image(), progress=ctx)
-        video = backends.video(ctx.job.video_model)
+        token = ctx.job.token
+        pipeline.keyframes(store, backends.image(token), progress=ctx)
+        video = backends.video(ctx.job.video_model, token)
         fallback = None if ctx.job.video_model == "stills" else backends.stills()
         pipeline.clips(store, video, fallback=fallback, progress=ctx)
         pipeline.compose(store, settings, video.name, progress=ctx)

@@ -67,7 +67,7 @@ def test_other_errors_become_remote_error(tmp_path, frame):
 
 
 def test_missing_video_file_is_a_remote_error(tmp_path, frame):
-    with pytest.raises(RemoteError, match="no video"):
+    with pytest.raises(RemoteError, match="video from wan: no file"):
         backend(HFSpaceWan, FakeClient(result="/nope.mp4")).animate(frame, "w", tmp_path / "o.mp4", 5, 1)
 
 
@@ -141,3 +141,53 @@ def test_settings_from_env_reads_overrides(tmp_path):
     s = Settings.from_env({"NIYVARU_PROJECTS_DIR": str(tmp_path), "NIYVARU_FFMPEG_BIN": "/x/ffmpeg"})
     assert s.projects_dir == tmp_path
     assert s.ffmpeg_bin == "/x/ffmpeg"
+
+
+class GalleryClient:
+    def __init__(self, result=None, error: Exception | None = None) -> None:
+        self.result = result
+        self.error = error
+        self.args: tuple = ()
+
+    def predict(self, *args, **kwargs):
+        self.args = args
+        if self.error:
+            raise self.error
+        return self.result
+
+
+def test_zimage_space_renders_16_9_with_a_pinned_seed(tmp_path):
+    from niyvaru_engine.render.hf_space import HFSpaceZImage
+
+    remote = tmp_path / "remote.webp"
+    remote.write_bytes(b"img")
+    client = GalleryClient(result=([{"image": {"path": str(remote)}, "caption": None}], "11", 11))
+    out = tmp_path / "keyframes" / "01.png"
+    backend(HFSpaceZImage, client).render("a street", out, 1280, 720, 11)
+    assert out.read_bytes() == b"img"
+    assert client.args[:6] == ("a street", "1280x720 ( 16:9 )", 11, 9, 3.0, False)
+
+
+@pytest.mark.parametrize(
+    ("result", "match"),
+    [
+        ((), "returned no image"),
+        (([],), "returned no image"),
+        (([{"image": {"path": None}}],), "no image file"),
+    ],
+)
+def test_zimage_space_rejects_empty_results(tmp_path, result, match):
+    from niyvaru_engine.render.hf_space import HFSpaceZImage
+
+    with pytest.raises(RemoteError, match=match):
+        backend(HFSpaceZImage, GalleryClient(result=result)).render("p", tmp_path / "o.png", 1280, 720, 1)
+
+
+def test_zimage_space_maps_quota_and_rejects_odd_sizes(tmp_path):
+    from niyvaru_engine.render.hf_space import HFSpaceZImage
+
+    quota = GalleryClient(error=RuntimeError("You have exceeded your free ZeroGPU quota"))
+    with pytest.raises(QuotaError):
+        backend(HFSpaceZImage, quota).render("p", tmp_path / "o.png", 1280, 720, 1)
+    with pytest.raises(ValueError, match="16:9"):
+        backend(HFSpaceZImage, GalleryClient()).render("p", tmp_path / "o.png", 1000, 1000, 1)

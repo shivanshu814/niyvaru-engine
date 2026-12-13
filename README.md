@@ -232,10 +232,28 @@ sequenceDiagram
 - **Local only**: the server binds to 127.0.0.1 and has no login. Media is served only from inside the job's
   project folder (png, mp4, json). Prompts are capped at 1,000 characters; at most 10 jobs wait in the queue.
 
+### Public demo on a free Hugging Face Space
+
+The same studio runs on a free CPU Space with no Mac involved (`deploy/hf-space/`). Set `NIYVARU_HOSTED=1`
+and the studio changes three things: every job must carry the person's own Hugging Face token, keyframes
+render on the Z-Image-Turbo ZeroGPU Space instead of this machine, and each browser lists only its own jobs.
+GPU time is charged to that person's free quota (about one full video a day on a free account; extra shots
+fall back to stills), so the demo costs nothing to run. The director is Qwen2.5-3B-Instruct on the Space CPU
+via llama.cpp.
+
+```bash
+HF_WRITE_TOKEN=hf_... uv run python deploy/deploy_space.py <owner>/niyvaru-studio
+```
+
+Tokens are validated, used only while that job runs, never written to disk or logs, scrubbed from error
+messages, and never returned by the API. One person can have one video in progress at a time; old finished
+jobs and their files are evicted after 100.
+
 | Endpoint | What |
 | --- | --- |
-| `POST /api/jobs` | `{"prompt": "...", "video_model": "wan" \| "ltx" \| "stills"}`, returns 201 with the job, 422 or 429 as `application/problem+json` |
-| `GET /api/jobs` | the 50 newest jobs |
+| `POST /api/jobs` | `{"prompt": "...", "video_model": "wan" \| "ltx" \| "stills", "hf_token": "hf_..."}` (token required when hosted), returns 201 with the job; 409, 422 or 429 as `application/problem+json` |
+| `GET /api/config` | `{"token_required": bool}` |
+| `GET /api/jobs?ids=a,b` | those jobs (hosted needs `ids`; local without `ids` lists the 50 newest) |
 | `GET /api/jobs/{id}` | one job with its full event log |
 | `GET /api/jobs/{id}/events` | Server-Sent Events; resumes from `Last-Event-ID` or `?after=<seq>` |
 | `GET /api/jobs/{id}/files/{path}` | a keyframe, clip, plan or the final video of that job |

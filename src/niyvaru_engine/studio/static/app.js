@@ -47,6 +47,17 @@ const fileUrl = (jobId, path) =>
   `/api/jobs/${encodeURIComponent(jobId)}/files/${path.split("/").map(encodeURIComponent).join("/")}`;
 
 let current = null;
+let config = { token_required: false };
+const TOKEN_KEY = "niyvaru.hf_token";
+const JOBS_KEY = "niyvaru.jobs";
+const myJobs = () => {
+  try {
+    return JSON.parse(localStorage.getItem(JOBS_KEY) || "[]").filter((id) => /^[0-9a-f]{12}$/.test(id));
+  } catch {
+    return [];
+  }
+};
+const rememberJob = (id) => localStorage.setItem(JOBS_KEY, JSON.stringify([id, ...myJobs().filter((x) => x !== id)].slice(0, 30)));
 
 function newState(job) {
   return {
@@ -78,7 +89,9 @@ async function refreshRecent() {
   const ticket = ++recentRequest;
   let jobs;
   try {
-    jobs = await api("/api/jobs");
+    const ids = myJobs();
+    if (config.token_required && ids.length === 0) jobs = [];
+    else jobs = await api(config.token_required ? `/api/jobs?ids=${ids.join(",")}` : "/api/jobs");
   } catch {
     return;
   }
@@ -533,14 +546,24 @@ function setupComposer() {
     const prompt = $("prompt").value.trim();
     showFormError("");
     if (prompt.length < 3) return showFormError("Describe the walk in a few words.");
+    const token = $("token").value.trim();
+    if (config.token_required && !/^hf_[A-Za-z0-9]{20,80}$/.test(token)) {
+      $("token").focus();
+      return showFormError("Paste your Hugging Face token first. It starts with hf_.");
+    }
     $("go").disabled = true;
     try {
       const model = document.querySelector('input[name="model"]:checked').value;
+      const payload = { prompt, video_model: model };
+      if (token) payload.hf_token = token;
       const job = await api("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt, video_model: model }),
+        body: JSON.stringify(payload),
       });
+      if (token && $("remember").checked) localStorage.setItem(TOKEN_KEY, token);
+      else localStorage.removeItem(TOKEN_KEY);
+      rememberJob(job.id);
       $("prompt").value = "";
       await openJob(job.id);
     } catch (err) {
@@ -560,8 +583,21 @@ function setupComposer() {
   });
 }
 
+async function loadConfig() {
+  try {
+    config = await api("/api/config");
+  } catch {
+    /* local defaults */
+  }
+  $("tokenBox").hidden = !config.token_required;
+  const saved = localStorage.getItem(TOKEN_KEY);
+  if (saved) $("token").value = saved;
+}
+
 setupComposer();
-refreshRecent();
-const fromHash = location.hash.slice(1);
-if (/^[0-9a-f]{12}$/.test(fromHash)) openJob(fromHash);
-setInterval(refreshRecent, 15000);
+loadConfig().then(() => {
+  refreshRecent();
+  const fromHash = location.hash.slice(1);
+  if (/^[0-9a-f]{12}$/.test(fromHash)) openJob(fromHash);
+  setInterval(refreshRecent, 15000);
+});

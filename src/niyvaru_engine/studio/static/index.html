@@ -26,9 +26,21 @@
           <div class="segmented" role="radiogroup" aria-label="Video model" id="models">
             <label><input type="radio" name="model" value="wan" checked><span>Wan 2.2<small>best motion</small></span></label>
             <label><input type="radio" name="model" value="ltx"><span>LTX<small>faster</small></span></label>
-            <label><input type="radio" name="model" value="stills"><span>Stills<small>free, local</small></span></label>
+            <label><input type="radio" name="model" value="stills"><span>Stills<small>free, no GPU</small></span></label>
           </div>
           <div class="examples" id="examples"></div>
+        </div>
+        <div class="token" id="tokenBox" hidden>
+          <div class="token-row">
+            <input type="password" id="token" placeholder="Your Hugging Face token (hf_...)" autocomplete="off"
+              spellcheck="false" aria-label="Hugging Face token">
+            <a href="https://huggingface.co/settings/tokens/new?tokenType=read" target="_blank"
+              rel="noopener noreferrer">Get a free token</a>
+          </div>
+          <label class="remember"><input type="checkbox" id="remember" checked> Remember on this device</label>
+          <p class="hint">Images and clips run on your free Hugging Face GPU time, about one video a day on a free
+            account; shots beyond it become slow push-ins. The token goes only with your request and is not
+            stored on the server.</p>
         </div>
         <p id="formError" class="error" hidden></p>
       </form>

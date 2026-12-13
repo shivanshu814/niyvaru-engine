@@ -7,6 +7,7 @@ inspection.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import queue
@@ -14,7 +15,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -27,6 +28,7 @@ log = logging.getLogger(__name__)
 JobStatus = Literal["queued", "running", "done", "failed"]
 JOB_ID = re.compile(r"^[0-9a-f]{12}$")
 MAX_WAITING = 10
+MAX_KEPT = 100  # finished jobs kept in memory; older ones are evicted (and their files, via on_evict)
 WAIT_TIMEOUT_S = 15.0
 
 
@@ -42,6 +44,10 @@ class Job:
     output: str | None = None  # path relative to the project folder
     error: str = ""
     events: list[dict[str, Any]] = field(default_factory=list)
+    # The person's Hugging Face token: used for their GPU quota, kept in memory only while the job runs,
+    # never logged, never returned by the API.
+    token: str = field(default="", repr=False)
+    owner: str = field(default="", repr=False)
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -60,6 +66,14 @@ class Job:
 
 class QueueFull(Exception):
     pass
+
+
+class Busy(Exception):
+    """The same person already has a video waiting or in progress."""
+
+
+def owner_of(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:16] if token else ""
 
 
 class JobContext:
@@ -87,11 +101,15 @@ class JobManager:
         *,
         clock: Callable[[], float] = time.time,
         max_waiting: int = MAX_WAITING,
+        max_kept: int = MAX_KEPT,
+        on_evict: Callable[[Job], None] | None = None,
     ) -> None:
         self._runner = runner
         self._log_dir = log_dir
         self._clock = clock
         self._max_waiting = max_waiting
+        self._max_kept = max_kept
+        self._on_evict = on_evict
         self._jobs: dict[str, Job] = {}
         self._changed = threading.Condition()
         self._queue: queue.Queue[Job | None] = queue.Queue()
@@ -113,13 +131,20 @@ class JobManager:
 
     # public API
 
-    def submit(self, prompt: str, video_model: str) -> Job:
+    def submit(self, prompt: str, video_model: str, token: str = "") -> Job:
+        owner = owner_of(token)
         with self._changed:
-            waiting = sum(1 for j in self._jobs.values() if j.status == "queued")
+            active = [j for j in self._jobs.values() if j.status in {"queued", "running"}]
+            if owner and any(j.owner == owner for j in active):
+                raise Busy("you already have a video in progress; wait for it to finish")
+            waiting = sum(1 for j in active if j.status == "queued")
             if waiting >= self._max_waiting:
                 raise QueueFull(f"{waiting} jobs are already waiting")
-            job = Job(uuid.uuid4().hex[:12], prompt, video_model, created_at=self._clock())
+            job = Job(
+                uuid.uuid4().hex[:12], prompt, video_model, created_at=self._clock(), token=token, owner=owner
+            )
             self._jobs[job.id] = job
+        self._evict_old()
         self.record(job, ProgressEvent("job", "queued").to_json())
         self._queue.put(job)
         return job
@@ -127,9 +152,26 @@ class JobManager:
     def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id) if JOB_ID.match(job_id) else None
 
-    def list(self) -> list[Job]:
+    def list(self, ids: Collection[str] | None = None) -> list[Job]:
+        """All jobs, newest first; or only the given ids (a hosted page lists just its own)."""
         with self._changed:
-            return sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
+            jobs = self._jobs.values() if ids is None else [self._jobs[i] for i in ids if i in self._jobs]
+            return sorted(jobs, key=lambda j: j.created_at, reverse=True)
+
+    def _evict_old(self) -> None:
+        with self._changed:
+            finished = sorted(
+                (j for j in self._jobs.values() if j.status in {"done", "failed"}), key=lambda j: j.created_at
+            )
+            evicted = finished[: max(0, len(finished) - self._max_kept)]
+            for job in evicted:
+                del self._jobs[job.id]
+        for job in evicted:
+            if self._on_evict is not None:
+                try:
+                    self._on_evict(job)
+                except OSError as err:
+                    log.warning("could not clean up job %s: %s", job.id, err)
 
     def follow(
         self, job_id: str, after: int = 0, wait_s: float = WAIT_TIMEOUT_S
@@ -195,8 +237,11 @@ class JobManager:
             output = self._runner(JobContext(self, job))
         except Exception as err:
             kind = "quota" if isinstance(err, QuotaError) else type(err).__name__
-            log.warning("job %s failed (%s): %s", job.id, kind, err)
-            message = str(err)[:500] or kind
+            message = str(err)
+            if job.token:
+                message = message.replace(job.token, "[token]")
+            message = message[:500] or kind
+            log.warning("job %s failed (%s): %s", job.id, kind, message)
             self.record(
                 job,
                 ProgressEvent(
@@ -205,6 +250,8 @@ class JobManager:
             )
             self.update(job, status="failed", error=message)
             return
+        finally:
+            job.token = ""  # the token is needed only while the job runs
         self.record(
             job, ProgressEvent("job", "done", elapsed_s=time.monotonic() - started, artifact=output).to_json()
         )

@@ -1,6 +1,8 @@
 """Studio web server: submit a prompt, follow the job live over Server-Sent Events, view every file it makes.
 
-Local tool: binds to 127.0.0.1 by default and has no login. Do not expose it to a network as is.
+Local mode binds to 127.0.0.1 and uses this machine. Hosted mode (a public demo) requires each person's own
+Hugging Face token with every job, so GPU time is charged to their free quota, and lists only their own jobs.
+Tokens are never logged, stored on disk or returned.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from niyvaru_engine.director import MAX_PROMPT_CHARS
 from niyvaru_engine.store import ProjectStore
-from niyvaru_engine.studio.jobs import JobManager, QueueFull
+from niyvaru_engine.studio.jobs import JOB_ID, Busy, JobManager, QueueFull
 
 MEDIA_TYPES = {".png": "image/png", ".mp4": "video/mp4", ".json": "application/json"}
 STATIC_FILES = {"index.html": "text/html", "app.js": "text/javascript", "app.css": "text/css"}
@@ -39,6 +41,7 @@ class JobRequest(BaseModel):
 
     prompt: str = Field(min_length=3, max_length=MAX_PROMPT_CHARS)
     video_model: Literal["wan", "ltx", "stills"] = "wan"
+    hf_token: str | None = Field(default=None, pattern=r"^hf_[A-Za-z0-9]{20,80}$", repr=False)
 
 
 def problem(status: int, code: str, message: str, **extra: Any) -> JSONResponse:
@@ -52,7 +55,7 @@ def _sse(event: dict[str, Any] | None) -> str:
     return f"id: {event['seq']}\nevent: progress\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-def create_app(manager: JobManager, projects_dir: Path) -> FastAPI:
+def create_app(manager: JobManager, projects_dir: Path, *, hosted: bool = False) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         manager.start()
@@ -84,17 +87,28 @@ def create_app(manager: JobManager, projects_dir: Path) -> FastAPI:
             return problem(404, "not_found", "no such file")
         return Response(static.joinpath(name).read_bytes(), media_type=STATIC_FILES[name])
 
+    @app.get("/api/config")
+    def config() -> dict[str, Any]:
+        return {"token_required": hosted, "max_prompt_chars": MAX_PROMPT_CHARS}
+
     @app.post("/api/jobs", status_code=201)
     def submit(body: JobRequest) -> Any:
+        if hosted and not body.hf_token:
+            return problem(422, "token_required", "add your Hugging Face token to make a video")
         try:
-            job = manager.submit(body.prompt, body.video_model)
+            job = manager.submit(body.prompt, body.video_model, token=body.hf_token or "")
         except QueueFull as err:
             return problem(429, "queue_full", str(err))
+        except Busy as err:
+            return problem(409, "busy", str(err))
         return job.summary()
 
     @app.get("/api/jobs")
-    def jobs() -> list[dict[str, Any]]:
-        return [j.summary() for j in manager.list()[:50]]
+    def jobs(ids: str = "") -> list[dict[str, Any]]:
+        wanted = [i for i in ids.split(",") if JOB_ID.match(i)][:50] if ids else None
+        if hosted and wanted is None:
+            return []  # on a shared host a page sees only the jobs it made
+        return [j.summary() for j in manager.list(wanted)[:50]]
 
     @app.get("/api/jobs/{job_id}")
     def job(job_id: str) -> Any:

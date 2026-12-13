@@ -32,6 +32,9 @@ class Settings:
     # Any OpenAI-compatible chat endpoint; "off" disables the director (prompts must read "from A to B").
     director_url: str = "http://127.0.0.1:8080/v1"
     director_model: str = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+    # Hosted studio (for example a Hugging Face Space): each person brings their own Hugging Face token,
+    # images render on ZeroGPU instead of this machine, and people see only their own videos.
+    hosted: bool = False
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -50,6 +53,7 @@ class Settings:
             font_path=Path(font).expanduser() if font else _default_font(),
             director_url=env.get("NIYVARU_DIRECTOR_URL", cls.director_url),
             director_model=env.get("NIYVARU_DIRECTOR_MODEL", cls.director_model),
+            hosted=env.get("NIYVARU_HOSTED", "").lower() in {"1", "true", "yes"},
         )
 
     def hf_token(self, env: dict[str, str] | None = None) -> str:

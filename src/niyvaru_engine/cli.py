@@ -126,27 +126,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _studio(settings: Settings, host: str, port: int) -> int:
     import uvicorn  # imported here so the plain CLI does not pay for the web stack
 
-    from niyvaru_engine.director import Director
-    from niyvaru_engine.studio.jobs import JobManager
-    from niyvaru_engine.studio.run import Backends, make_runner
-    from niyvaru_engine.studio.server import create_app
+    from niyvaru_engine.studio.wiring import build_app
 
-    def director() -> Director | None:
-        if settings.director_url.lower() == "off":
-            return None
-        return Director(settings.director_url, settings.director_model)
-
-    backends = Backends(
-        director=director,
-        image=lambda: _image_backend(settings),
-        video=lambda model: _video_backend(settings, model),
-        stills=lambda: StillsMotion(settings.ffmpeg_bin),
-    )
-    manager = JobManager(make_runner(settings, backends), settings.projects_dir / "_studio")
-    if host not in {"127.0.0.1", "localhost", "::1"}:
-        log.warning("studio has no login; binding to %s exposes it to the network", host)
-    log.info("studio: http://%s:%d  (director: %s)", host, port, settings.director_url)
-    uvicorn.run(create_app(manager, settings.projects_dir), host=host, port=port, log_level="warning")
+    if host not in {"127.0.0.1", "localhost", "::1"} and not settings.hosted:
+        log.warning("studio has no login; binding to %s exposes this machine's GPU and token", host)
+    mode = "hosted: each person brings a Hugging Face token" if settings.hosted else "local"
+    log.info("studio: http://%s:%d  (%s; director: %s)", host, port, mode, settings.director_url)
+    uvicorn.run(build_app(settings), host=host, port=port, log_level="warning")
     return 0
 
 

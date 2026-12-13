@@ -13,7 +13,7 @@ from niyvaru_engine.errors import QuotaError
 from niyvaru_engine.geo.http import GeoHttp, RateLimiter
 from niyvaru_engine.progress import ProgressEvent
 from niyvaru_engine.store import ProjectStore
-from niyvaru_engine.studio.jobs import JobContext, JobManager, QueueFull
+from niyvaru_engine.studio.jobs import Busy, Job, JobContext, JobManager, QueueFull
 from niyvaru_engine.studio.run import Backends, make_runner, style_for
 from niyvaru_engine.studio.server import create_app
 
@@ -192,8 +192,8 @@ def test_runner_end_to_end_with_director_and_quota_fallback(settings, tmp_path, 
     stills = Stills()
     backends = Backends(
         director=lambda: Director("http://llm.test/v1", "m", transport=chat([brief, shots])),
-        image=FakeImages,
-        video=lambda model: QuotaWan(),
+        image=lambda token: FakeImages(),
+        video=lambda model, token: QuotaWan(),
         stills=lambda: stills,
     )
     job = run_job(settings, tmp_path, backends)
@@ -212,7 +212,12 @@ def test_runner_end_to_end_with_director_and_quota_fallback(settings, tmp_path, 
 
 
 def test_runner_without_director_reads_from_to(settings, tmp_path, geo):
-    backends = Backends(director=lambda: None, image=FakeImages, video=lambda m: Stills(), stills=Stills)
+    backends = Backends(
+        director=lambda: None,
+        image=lambda token: FakeImages(),
+        video=lambda m, token: Stills(),
+        stills=Stills,
+    )
     job = run_job(settings, tmp_path, backends, prompt="from Hotel to Gate", model="stills")
     assert job.status == "done", job.error
     assert job.title == "Hotel to Gate"
@@ -224,8 +229,8 @@ def test_runner_falls_back_when_director_is_offline(settings, tmp_path, geo):
 
     backends = Backends(
         director=lambda: Director("http://llm.test/v1", "m", transport=httpx.MockTransport(offline)),
-        image=FakeImages,
-        video=lambda m: Stills(),
+        image=lambda token: FakeImages(),
+        video=lambda m, token: Stills(),
         stills=Stills,
     )
     job = run_job(settings, tmp_path, backends)
@@ -235,7 +240,12 @@ def test_runner_falls_back_when_director_is_offline(settings, tmp_path, geo):
 
 
 def test_runner_reports_unreadable_prompt(settings, tmp_path, geo):
-    backends = Backends(director=lambda: None, image=FakeImages, video=lambda m: Stills(), stills=Stills)
+    backends = Backends(
+        director=lambda: None,
+        image=lambda token: FakeImages(),
+        video=lambda m, token: Stills(),
+        stills=Stills,
+    )
     job = run_job(settings, tmp_path, backends, prompt="something nice")
     assert job.status == "failed"
     assert "from <place> to <place>" in job.error
@@ -332,3 +342,129 @@ def test_files_are_served_only_from_the_project(api, settings):
     assert api.get(f"/api/jobs/{job.id}/files/../secret.png").status_code == 404
     assert api.get(f"/api/jobs/{job.id}/files/%2e%2e/secret.png").status_code == 404
     assert api.get(f"/api/jobs/{job.id}/files/keyframes/02.png").status_code == 404
+
+
+# ---- hosted mode ----
+
+TOKEN = "hf_" + "a" * 34
+
+
+@pytest.fixture
+def hosted(tmp_path, settings):
+    m = manager(tmp_path)
+    with TestClient(create_app(m, settings.projects_dir, hosted=True)) as client:
+        client.manager = m  # type: ignore[attr-defined]
+        yield client
+
+
+def test_hosted_requires_a_token_and_never_returns_it(hosted):
+    assert hosted.get("/api/config").json()["token_required"] is True
+    missing = hosted.post("/api/jobs", json={"prompt": "Hotel to Gate"})
+    assert (missing.status_code, missing.json()["code"]) == (422, "token_required")
+    bad = hosted.post("/api/jobs", json={"prompt": "Hotel to Gate", "hf_token": "not-a-token"})
+    assert bad.status_code == 422
+    assert "not-a-token" not in bad.text
+    ok = hosted.post("/api/jobs", json={"prompt": "Hotel to Gate", "hf_token": TOKEN})
+    assert ok.status_code == 201
+    assert TOKEN not in ok.text
+    assert TOKEN not in hosted.get(f"/api/jobs/{ok.json()['id']}").text
+
+
+def test_hosted_lists_only_the_jobs_a_page_asks_for(hosted):
+    mine = hosted.manager.submit("A to B", "stills", token=TOKEN)
+    hosted.manager.submit("C to D", "stills", token="hf_" + "b" * 34)
+    assert hosted.get("/api/jobs").json() == []
+    listed = hosted.get(f"/api/jobs?ids={mine.id},nonsense").json()
+    assert [j["id"] for j in listed] == [mine.id]
+
+
+def test_one_active_job_per_person(tmp_path):
+    m = manager(tmp_path)
+    m.submit("A to B", "wan", token=TOKEN)
+    with pytest.raises(Busy):
+        m.submit("C to D", "wan", token=TOKEN)
+    m.submit("C to D", "wan", token="hf_" + "c" * 34)  # someone else is fine
+    m.submit("E to F", "wan")  # local jobs without a token are not limited per person
+
+
+def test_busy_is_409(tmp_path, settings):
+    release = threading.Event()
+    m = manager(tmp_path, lambda ctx: release.wait(5) and "out/x.mp4")
+    with TestClient(create_app(m, settings.projects_dir, hosted=True)) as client:
+        first = client.post("/api/jobs", json={"prompt": "Hotel to Gate", "hf_token": TOKEN})
+        second = client.post("/api/jobs", json={"prompt": "Hotel to Gate", "hf_token": TOKEN})
+        release.set()
+    assert first.status_code == 201
+    assert (second.status_code, second.json()["code"]) == (409, "busy")
+
+
+def test_token_is_dropped_after_the_job_and_scrubbed_from_errors(tmp_path):
+    seen = {}
+
+    def runner(ctx: JobContext) -> str:
+        seen["token"] = ctx.job.token
+        raise RuntimeError(f"upstream said: bad token {ctx.job.token}")
+
+    m = manager(tmp_path, runner)
+    job = m.submit("A to B", "wan", token=TOKEN)
+    m.run_one(job)
+    assert seen["token"] == TOKEN
+    assert job.token == ""
+    assert TOKEN not in job.error and "[token]" in job.error
+    assert TOKEN not in (tmp_path / "_studio" / f"{job.id}.jsonl").read_text()
+    assert TOKEN not in repr(job)
+
+
+def test_old_finished_jobs_are_evicted(tmp_path):
+    evicted = []
+    m = manager(tmp_path, max_kept=1, on_evict=evicted.append)
+    first = m.submit("A to B", "wan")
+    m.run_one(first)
+    second = m.submit("C to D", "wan")
+    m.run_one(second)
+    m.submit("E to F", "wan")
+    assert evicted == [first]
+    assert m.get(first.id) is None
+    assert m.get(second.id) is not None
+
+
+def test_wiring_uses_zerogpu_images_when_hosted(tmp_path):
+    from niyvaru_engine.config import Settings
+    from niyvaru_engine.render.hf_space import HFSpaceWan, HFSpaceZImage
+    from niyvaru_engine.render.mflux import MfluxZImage
+    from niyvaru_engine.studio.wiring import build_app, build_backends
+
+    hosted_backends = build_backends(Settings(projects_dir=tmp_path, hosted=True, director_url="off"))
+    assert isinstance(hosted_backends.image(TOKEN), HFSpaceZImage)
+    assert isinstance(hosted_backends.video("wan", TOKEN), HFSpaceWan)
+    assert hosted_backends.video("stills", "").name == "stills"
+    assert hosted_backends.director() is None
+
+    local = build_backends(Settings(projects_dir=tmp_path))
+    assert isinstance(local.image(""), MfluxZImage)
+    assert local.director() is not None
+    assert build_app(Settings(projects_dir=tmp_path, hosted=True)).title == "Niyvaru Studio"
+
+
+def test_hosted_eviction_removes_project_files(tmp_path):
+    from niyvaru_engine.config import Settings
+    from niyvaru_engine.studio import wiring
+
+    settings = Settings(projects_dir=tmp_path, hosted=True)
+    captured = {}
+    real = wiring.JobManager
+
+    def spy(*args, **kwargs):
+        captured["evict"] = kwargs["on_evict"]
+        return real(*args, **kwargs)
+
+    wiring.JobManager = spy  # type: ignore[misc]
+    try:
+        wiring.build_app(settings)
+    finally:
+        wiring.JobManager = real  # type: ignore[misc]
+    folder = ProjectStore(tmp_path, "old-walk").dir
+    folder.mkdir(parents=True)
+    job = Job("a" * 12, "p", "wan", 0.0, slug="old-walk")
+    captured["evict"](job)
+    assert not folder.exists()
