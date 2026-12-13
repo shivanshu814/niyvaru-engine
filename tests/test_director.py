@@ -156,3 +156,29 @@ def test_director_rejects_bad_prompts_before_calling(prompt):
 
     with pytest.raises(ValueError):
         director(handler).brief(prompt)
+
+
+def test_director_sends_api_key_and_low_reasoning_for_gpt_oss():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["auth"] = request.headers.get("authorization")
+        seen["body"] = json.loads(request.content)
+        return chat_reply('{"from": "A", "to": "B"}')
+
+    d = Director(
+        "http://llm.test/v1", "openai/gpt-oss-120b", api_key="k", transport=httpx.MockTransport(handler)
+    )
+    d.brief("A to B")
+    assert seen["auth"] == "Bearer k"
+    assert seen["body"]["reasoning_effort"] == "low"
+    plain = director(lambda r: chat_reply('{"from": "A", "to": "B"}'))
+    assert "authorization" not in plain._client.headers
+
+
+def test_settings_keep_the_director_key_out_of_repr():
+    from niyvaru_engine.config import Settings
+
+    s = Settings.from_env({"NIYVARU_DIRECTOR_API_KEY": "secret-key"})
+    assert s.director_api_key == "secret-key"
+    assert "secret-key" not in repr(s)

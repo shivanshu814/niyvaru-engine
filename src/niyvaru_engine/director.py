@@ -166,12 +166,16 @@ class Director:
         base_url: str,
         model: str,
         *,
+        api_key: str | None = None,
         timeout_s: float = 300.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
-        self._client = httpx.Client(timeout=timeout_s, transport=transport)
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self._client = httpx.Client(timeout=timeout_s, transport=transport, headers=headers)
+        # Reasoning models (gpt-oss) spend tokens thinking; keep it short so the JSON answer fits.
+        self._extra: dict[str, Any] = {"reasoning_effort": "low"} if "gpt-oss" in model else {}
 
     def close(self) -> None:
         self._client.close()
@@ -184,7 +188,8 @@ class Director:
                     "model": self.model,
                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                     "temperature": 0.4,
-                    "max_tokens": 1500,
+                    "max_tokens": 3000,
+                    **self._extra,
                 },
             )
         except httpx.HTTPError as err:

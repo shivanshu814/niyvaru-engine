@@ -33,7 +33,9 @@ def build_backends(settings: Settings) -> Backends:
     def director() -> Director | None:
         if settings.director_url.lower() == "off":
             return None
-        return Director(settings.director_url, settings.director_model)
+        return Director(
+            settings.director_url, settings.director_model, api_key=settings.director_api_key or None
+        )
 
     def image(token: str) -> ImageBackend:
         if settings.hosted:

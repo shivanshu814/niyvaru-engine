@@ -1,0 +1,17 @@
+.venv
+.git
+.github
+.claude
+projects
+context
+tests
+*.mp4
+*.png
+!src/**/*.png
+.env
+.env.*
+.hf_token
+.hf_write_token
+.groq_key
+.render_key
+CLAUDE.md
