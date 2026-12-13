@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Niyvaru Studio</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">Niyvaru <span>Studio</span></div>
+    <div class="note">Real route from OpenStreetMap. Scenery is AI-generated.</div>
+  </header>
+
+  <main class="layout">
+    <aside class="side">
+      <form id="composer" class="card composer" autocomplete="off">
+        <label for="prompt">Describe the walk</label>
+        <textarea id="prompt" maxlength="1000" rows="4" required
+          placeholder="Walk from Address Jabal Omar in Makkah to King Fahd Gate at golden hour, pilgrims in white ihram"></textarea>
+        <div class="examples" id="examples"></div>
+        <div class="row">
+          <select id="model" aria-label="Video model">
+            <option value="wan">Wan 2.2 (free GPU, best motion)</option>
+            <option value="ltx">LTX-Video (free GPU, faster)</option>
+            <option value="stills">Stills (free, on this Mac)</option>
+          </select>
+          <button id="go" type="submit">Make video</button>
+        </div>
+        <p id="formError" class="error" hidden></p>
+      </form>
+
+      <section class="card">
+        <h2>Videos</h2>
+        <ul id="jobs" class="jobs"></ul>
+        <p id="noJobs" class="muted">Nothing yet. Describe a walk above.</p>
+      </section>
+    </aside>
+
+    <section class="stage-area" id="detail" hidden>
+      <div class="card head">
+        <div>
+          <h1 id="title"></h1>
+          <p id="prompt-echo" class="muted"></p>
+        </div>
+        <div class="head-right">
+          <span id="status" class="pill"></span>
+          <span id="total" class="timer"></span>
+        </div>
+      </div>
+
+      <ol class="stages" id="stages"></ol>
+      <p id="jobError" class="error card" hidden></p>
+
+      <section class="card" id="finalCard" hidden>
+        <h2>Final video</h2>
+        <video id="final" controls playsinline></video>
+        <a id="download" class="button-link" download>Download MP4</a>
+      </section>
+
+      <section class="card">
+        <h2>Shots <span id="shotCount" class="muted"></span></h2>
+        <div id="shots" class="shots"></div>
+        <p id="shotsWaiting" class="muted">Shots appear once the route is planned.</p>
+      </section>
+
+      <section class="card">
+        <h2>Live log</h2>
+        <ol id="log" class="log"></ol>
+      </section>
+    </section>
+
+    <section class="stage-area empty" id="empty">
+      <div class="card hero">
+        <h1>Type a walk, watch it being made</h1>
+        <p>Any two real places in the world. The route, names and distances come from map data; the director
+          writes the scene; images render on this Mac and clips on a free GPU. Every step shows here live.</p>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

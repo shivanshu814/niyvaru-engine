@@ -29,10 +29,14 @@ class Settings:
     hf_token_file: Path | None = None
     font_path: Path | None = None
     http_timeout_s: float = 30.0
+    # Any OpenAI-compatible chat endpoint; "off" disables the director (prompts must read "from A to B").
+    director_url: str = "http://127.0.0.1:8080/v1"
+    director_model: str = "mlx-community/Qwen2.5-7B-Instruct-4bit"
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
-        env = dict(os.environ) if env is None else env
+        # An empty value (as copied from .env.example) means "use the default".
+        env = {k: v for k, v in (dict(os.environ) if env is None else env).items() if v.strip()}
         root = Path(env.get("NIYVARU_PROJECTS_DIR", "projects")).expanduser()
         token_file = env.get("NIYVARU_HF_TOKEN_FILE")
         font = env.get("NIYVARU_FONT")
@@ -44,6 +48,8 @@ class Settings:
             ffprobe_bin=env.get("NIYVARU_FFPROBE_BIN", "ffprobe"),
             hf_token_file=Path(token_file).expanduser() if token_file else None,
             font_path=Path(font).expanduser() if font else _default_font(),
+            director_url=env.get("NIYVARU_DIRECTOR_URL", cls.director_url),
+            director_model=env.get("NIYVARU_DIRECTOR_MODEL", cls.director_model),
         )
 
     def hf_token(self, env: dict[str, str] | None = None) -> str:

@@ -184,17 +184,78 @@ Output: `projects/<slug>/out/<slug>-<model>.mp4`, 1280x720, 24 fps, H.264.
 Exit codes: `0` done, `2` bad input or a failed step (the message says which), `3` free GPU quota used up
 (finished work is saved; run the same command later).
 
+## Studio: type a prompt, watch it being made
+
+```bash
+uv tool install mlx-lm                                               # once
+mlx_lm.server --model mlx-community/Qwen2.5-7B-Instruct-4bit --port 8080 &   # the director (about 4 GB)
+set -a; source .env; set +a
+uv run niyvaru studio                                                # open http://127.0.0.1:8000
+```
+
+Type something like "Eiffel Tower to the Louvre on a misty morning" and press **Make video**. The page shows,
+live: each stage with its own timer, every keyframe the moment it renders, every clip as it finishes (playing
+in place), which shots fell back to stills, the full event log, and the final video with a download link.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant S as Studio server
+    participant W as Worker (one job at a time)
+    participant D as Director (local LLM)
+    B->>S: POST /api/jobs {prompt, video_model}
+    S-->>B: 201 job id
+    B->>S: GET /api/jobs/{id}/events (Server-Sent Events)
+    W->>D: prompt
+    D-->>W: brief: from, to, scene, mood, shots
+    W->>W: geocode (worldwide), route, landmarks, plan
+    W->>D: route facts + draft shots
+    D-->>W: shot prompts (validated)
+    loop every shot
+        W-->>S: keyframes started / done
+        S-->>B: event, then the image appears
+    end
+    loop every shot
+        W-->>S: clips started / done / fallback
+        S-->>B: event, then the clip plays
+    end
+    W-->>S: compose done
+    S-->>B: final video
+```
+
+- **Any place on earth**: pinned gazetteer, then Nominatim, then Photon, which forgives typos.
+- **Director is optional**: without it (`NIYVARU_DIRECTOR_URL=off`, or the server is not running) write the
+  prompt as "from A to B" and the template prompts are used. Any OpenAI-compatible endpoint works, for
+  example Ollama at `http://127.0.0.1:11434/v1` with `NIYVARU_DIRECTOR_MODEL=qwen2.5:7b`.
+- **Never stuck on quota**: in the studio, a shot whose clip hits the free GPU quota is made with stills and
+  marked "stills fallback", so the video always finishes.
+- **Local only**: the server binds to 127.0.0.1 and has no login. Media is served only from inside the job's
+  project folder (png, mp4, json). Prompts are capped at 1,000 characters; at most 10 jobs wait in the queue.
+
+| Endpoint | What |
+| --- | --- |
+| `POST /api/jobs` | `{"prompt": "...", "video_model": "wan" \| "ltx" \| "stills"}`, returns 201 with the job, 422 or 429 as `application/problem+json` |
+| `GET /api/jobs` | the 50 newest jobs |
+| `GET /api/jobs/{id}` | one job with its full event log |
+| `GET /api/jobs/{id}/events` | Server-Sent Events; resumes from `Last-Event-ID` or `?after=<seq>` |
+| `GET /api/jobs/{id}/files/{path}` | a keyframe, clip, plan or the final video of that job |
+
 ## Code layout
 
 ```
 src/niyvaru_engine/
-  cli.py              niyvaru command: plan, show, keyframes, clips, compose, run
-  pipeline.py         the stages above; skip-if-done; stable seed per shot
+  cli.py              niyvaru command: plan, show, keyframes, clips, compose, run, studio
+  pipeline.py         the stages above; skip-if-done; stable seed per shot; progress events
+  progress.py         ProgressEvent (stage, status, shot, elapsed, artifact)
+  director.py         prompt to brief, route facts to shot prompts; validated LLM output
+  studio/             jobs (queue, events), run (the studio job), server (FastAPI, SSE), static UI
   config.py           settings from env; HF token loaded only when needed
   models.py           Place, Route, Landmark, Shot, Project (+ JSON)
   store.py            project folder paths, atomic writes
   errors.py           ConfigError, NotFoundError, RemoteError, QuotaError, RenderError
-  geo/                http (timeouts, retry, rate limit), geocode, routing, landmarks, geometry
+  geo/                http (timeouts, retry, rate limit), geocode (+ gazetteer, Photon), routing,
+                      landmarks, geometry
+  data/places.json    pinned places map search cannot find by name
   plan/shots.py       the shot planner
   render/             mflux (keyframes), hf_space (Wan, LTX); one class per model
   compose/            overlay (Pillow), ffmpeg (stills motion, final edit)
@@ -226,9 +287,9 @@ uv run ruff format --check . && uv run ruff check . && uv run mypy src
 ## Data and licenses
 
 - Map data © OpenStreetMap contributors (ODbL). Nominatim is called at most once per second with a real
-  User-Agent; Overpass and OSRM with timeouts and polite retries.
+  User-Agent; Photon (komoot), Overpass and OSRM with timeouts and polite retries.
 - Every frame says the scenery is AI-generated and the route and names come from OpenStreetMap.
-- Wan 2.2 and Z-Image-Turbo are Apache 2.0. LTX-Video uses the Lightricks license; check it before commercial use.
+- Wan 2.2, Z-Image-Turbo and Qwen2.5-7B-Instruct are Apache 2.0. LTX-Video uses the Lightricks license; check it before commercial use.
 
 ## Owner
 

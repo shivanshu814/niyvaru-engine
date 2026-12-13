@@ -6,6 +6,7 @@ niyvaru clips <slug> -m wan          # or ltx, or stills (free, local)
 niyvaru compose <slug> -m wan
 niyvaru run --from ... --to ... -m wan
 niyvaru show <slug>
+niyvaru studio                       # web app: prompt in, live progress, video out
 """
 
 from __future__ import annotations
@@ -88,6 +89,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("slug")
     p.add_argument("-m", "--model", choices=MODELS, default="wan")
 
+    p = sub.add_parser("studio", help="web app: type a prompt, watch the video being made")
+    p.add_argument("--host", default="127.0.0.1", help="bind address (default: this machine only)")
+    p.add_argument("--port", type=int, default=8000)
+
     p = sub.add_parser("run", help="every stage, resuming where it stopped")
     add_route_args(p)
     p.add_argument("-m", "--model", choices=MODELS, default="wan")
@@ -118,7 +123,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
 
+def _studio(settings: Settings, host: str, port: int) -> int:
+    import uvicorn  # imported here so the plain CLI does not pay for the web stack
+
+    from niyvaru_engine.director import Director
+    from niyvaru_engine.studio.jobs import JobManager
+    from niyvaru_engine.studio.run import Backends, make_runner
+    from niyvaru_engine.studio.server import create_app
+
+    def director() -> Director | None:
+        if settings.director_url.lower() == "off":
+            return None
+        return Director(settings.director_url, settings.director_model)
+
+    backends = Backends(
+        director=director,
+        image=lambda: _image_backend(settings),
+        video=lambda model: _video_backend(settings, model),
+        stills=lambda: StillsMotion(settings.ffmpeg_bin),
+    )
+    manager = JobManager(make_runner(settings, backends), settings.projects_dir / "_studio")
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        log.warning("studio has no login; binding to %s exposes it to the network", host)
+    log.info("studio: http://%s:%d  (director: %s)", host, port, settings.director_url)
+    uvicorn.run(create_app(manager, settings.projects_dir), host=host, port=port, log_level="warning")
+    return 0
+
+
 def _dispatch(args: argparse.Namespace, settings: Settings) -> int:
+    if args.command == "studio":
+        return _studio(settings, args.host, args.port)
     if args.command in {"plan", "run"}:
         store, project = pipeline.plan(
             settings,

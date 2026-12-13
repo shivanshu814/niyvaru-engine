@@ -1,0 +1,334 @@
+import json
+import threading
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from test_pipeline import FakeImages, FakeVideo, geo_transport
+
+from niyvaru_engine import pipeline
+from niyvaru_engine.director import Director
+from niyvaru_engine.errors import QuotaError
+from niyvaru_engine.geo.http import GeoHttp, RateLimiter
+from niyvaru_engine.progress import ProgressEvent
+from niyvaru_engine.store import ProjectStore
+from niyvaru_engine.studio.jobs import JobContext, JobManager, QueueFull
+from niyvaru_engine.studio.run import Backends, make_runner, style_for
+from niyvaru_engine.studio.server import create_app
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        self.t += 1
+        return self.t
+
+
+def manager(tmp_path: Path, runner=None, **kw) -> JobManager:
+    return JobManager(runner or (lambda ctx: "out/x.mp4"), tmp_path / "_studio", clock=Clock(), **kw)
+
+
+# ---- job manager ----
+
+
+def test_job_lifecycle_records_events_and_log(tmp_path):
+    def runner(ctx: JobContext) -> str:
+        ctx.update(title="T", slug="s")
+        ctx.emit(ProgressEvent("plan", "done", message="3 shots"))
+        return "out/s.mp4"
+
+    m = manager(tmp_path, runner)
+    job = m.submit("A to B", "wan")
+    m.run_one(job)
+    assert (job.status, job.title, job.output) == ("done", "T", "out/s.mp4")
+    assert [(e["stage"], e["status"]) for e in job.events] == [
+        ("job", "queued"), ("job", "started"), ("plan", "done"), ("job", "done"),
+    ]  # fmt: skip
+    assert [e["seq"] for e in job.events] == [0, 1, 2, 3]
+    lines = (tmp_path / "_studio" / f"{job.id}.jsonl").read_text().splitlines()
+    assert len(lines) == 4
+    assert json.loads(lines[2])["message"] == "3 shots"
+
+
+def test_job_failure_is_recorded(tmp_path):
+    def runner(ctx: JobContext) -> str:
+        raise QuotaError("free GPU quota used up")
+
+    m = manager(tmp_path, runner)
+    job = m.submit("A to B", "wan")
+    m.run_one(job)
+    assert job.status == "failed"
+    assert "quota" in job.error
+    assert job.events[-1]["status"] == "failed"
+
+
+def test_update_rejects_unknown_fields(tmp_path):
+    m = manager(tmp_path)
+    job = m.submit("A to B", "wan")
+    with pytest.raises(ValueError):
+        m.update(job, prompt="changed")
+
+
+def test_queue_limit(tmp_path):
+    m = manager(tmp_path, max_waiting=1)
+    m.submit("A to B", "wan")
+    with pytest.raises(QueueFull):
+        m.submit("C to D", "wan")
+
+
+def test_get_rejects_malformed_ids(tmp_path):
+    m = manager(tmp_path)
+    assert m.get("../etc") is None
+    assert m.get("0" * 12) is None
+
+
+def test_follow_replays_then_waits_then_ends(tmp_path):
+    release = threading.Event()
+
+    def runner(ctx: JobContext) -> str:
+        release.wait(5)
+        return "out/x.mp4"
+
+    m = manager(tmp_path, runner)
+    job = m.submit("A to B", "wan")
+    worker = threading.Thread(target=m.run_one, args=(job,))
+    worker.start()
+    seen = []
+    for event in m.follow(job.id, wait_s=0.05):
+        seen.append(event)
+        if event is None:
+            release.set()
+    worker.join(5)
+    statuses = [e["status"] for e in seen if e is not None]
+    assert statuses == ["queued", "started", "done"]
+    assert None in seen  # a keep-alive was sent while the job worked
+    assert list(m.follow(job.id, after=3)) == []
+    assert list(m.follow("f" * 12)) == []
+
+
+def test_worker_thread_runs_queue_and_stops(tmp_path):
+    done = threading.Event()
+
+    def runner(ctx: JobContext) -> str:
+        done.set()
+        return "out/x.mp4"
+
+    m = manager(tmp_path, runner)
+    m.start()
+    m.submit("A to B", "wan")
+    assert done.wait(5)
+    m.stop()
+
+
+def test_log_write_failure_does_not_break_the_job(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    m = JobManager(lambda ctx: "out/x.mp4", blocker / "sub", clock=Clock())
+    job = m.submit("A to B", "wan")
+    m.run_one(job)
+    assert job.status == "done"
+
+
+# ---- runner ----
+
+
+def chat(contents: list[str]) -> httpx.MockTransport:
+    answers = iter(contents)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": next(answers)}}]})
+
+    return httpx.MockTransport(handler)
+
+
+class Stills(FakeVideo):
+    name = "stills"
+
+
+class QuotaWan(FakeVideo):
+    name = "wan"
+
+    def animate(self, image, prompt, out, seconds, seed):
+        raise QuotaError("quota used up")
+
+
+@pytest.fixture
+def geo(monkeypatch):
+    def http(settings):
+        return GeoHttp("ua", max_attempts=1, limiter=RateLimiter({}), transport=geo_transport())
+
+    real_plan = pipeline.plan
+
+    def plan(settings, *args, **kwargs):
+        return real_plan(settings, *args, http_factory=lambda: http(settings), **kwargs)
+
+    monkeypatch.setattr(pipeline, "plan", plan)
+
+    def compose(store, settings, model, progress=None):
+        out = store.output(model)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"mp4")
+        if progress:
+            progress.emit(ProgressEvent("compose", "done", artifact=str(out.relative_to(store.dir))))
+        return str(out)
+
+    monkeypatch.setattr(pipeline, "compose", compose)
+
+
+def run_job(settings, tmp_path, backends, prompt="Hotel to Gate", model="wan"):
+    m = JobManager(make_runner(settings, backends), tmp_path / "_studio", clock=Clock())
+    job = m.submit(prompt, model)
+    m.run_one(job)
+    return job
+
+
+def test_runner_end_to_end_with_director_and_quota_fallback(settings, tmp_path, geo):
+    brief = '{"from": "Hotel", "to": "Gate", "scene": "families", "mood": "blue hour", "walk_shots": 1,'
+    brief += ' "title": "Hotel walk"}'
+    shots = json.dumps({"shots": [{"id": f"0{i}", "image_prompt": f"scene {i}"} for i in range(1, 5)]})
+    stills = Stills()
+    backends = Backends(
+        director=lambda: Director("http://llm.test/v1", "m", transport=chat([brief, shots])),
+        image=FakeImages,
+        video=lambda model: QuotaWan(),
+        stills=lambda: stills,
+    )
+    job = run_job(settings, tmp_path, backends)
+    assert job.status == "done", job.error
+    assert job.title == "Hotel walk"
+    assert job.slug is not None and job.slug.startswith("hotel-walk-")
+    assert job.output == "out/hotel-walk-wan.mp4".replace("hotel-walk", job.slug)
+    project = ProjectStore(settings.projects_dir, job.slug).load()
+    assert project.shots[0].image_prompt == "scene 1"
+    assert "blue hour" in project.style
+    assert project.context == "families"
+    stages = {(e["stage"], e["status"]) for e in job.events}
+    assert {("director", "done"), ("route", "done"), ("plan", "done"), ("keyframes", "done")} <= stages
+    assert ("clips", "fallback") in stages
+    assert len(stills.calls) == len(project.shots)
+
+
+def test_runner_without_director_reads_from_to(settings, tmp_path, geo):
+    backends = Backends(director=lambda: None, image=FakeImages, video=lambda m: Stills(), stills=Stills)
+    job = run_job(settings, tmp_path, backends, prompt="from Hotel to Gate", model="stills")
+    assert job.status == "done", job.error
+    assert job.title == "Hotel to Gate"
+
+
+def test_runner_falls_back_when_director_is_offline(settings, tmp_path, geo):
+    def offline(request):
+        raise httpx.ConnectError("refused")
+
+    backends = Backends(
+        director=lambda: Director("http://llm.test/v1", "m", transport=httpx.MockTransport(offline)),
+        image=FakeImages,
+        video=lambda m: Stills(),
+        stills=Stills,
+    )
+    job = run_job(settings, tmp_path, backends)
+    assert job.status == "done", job.error
+    assert ("director", "fallback") in {(e["stage"], e["status"]) for e in job.events}
+    assert ("plan", "fallback") in {(e["stage"], e["status"]) for e in job.events}
+
+
+def test_runner_reports_unreadable_prompt(settings, tmp_path, geo):
+    backends = Backends(director=lambda: None, image=FakeImages, video=lambda m: Stills(), stills=Stills)
+    job = run_job(settings, tmp_path, backends, prompt="something nice")
+    assert job.status == "failed"
+    assert "from <place> to <place>" in job.error
+
+
+def test_style_for_mood():
+    assert "blue hour" in style_for("blue hour")
+    assert "golden hour" in style_for("")
+
+
+# ---- HTTP API ----
+
+
+@pytest.fixture
+def api(tmp_path, settings):
+    m = manager(tmp_path)
+    with TestClient(create_app(m, settings.projects_dir)) as client:
+        client.manager = m  # type: ignore[attr-defined]
+        yield client
+
+
+def test_page_and_static_files_have_security_headers(api):
+    page = api.get("/")
+    assert page.status_code == 200
+    assert "Niyvaru Studio" in page.text
+    assert "default-src 'self'" in page.headers["content-security-policy"]
+    assert page.headers["x-content-type-options"] == "nosniff"
+    assert api.get("/static/app.js").headers["content-type"].startswith("text/javascript")
+    assert api.get("/static/secret.txt").status_code == 404
+
+
+def test_submit_validates_input(api):
+    bad = api.post("/api/jobs", json={"prompt": "x", "video_model": "sora", "extra": 1})
+    assert bad.status_code == 422
+    assert bad.headers["content-type"] == "application/problem+json"
+    assert set(bad.json()["fields"]) == {"prompt", "video_model", "extra"}
+    too_long = api.post("/api/jobs", json={"prompt": "x" * 1001})
+    assert too_long.status_code == 422
+
+
+def test_submit_list_get_and_stream(api):
+    created = api.post("/api/jobs", json={"prompt": "Hotel to Gate", "video_model": "stills"})
+    assert created.status_code == 201
+    job_id = created.json()["id"]
+    assert any(j["id"] == job_id for j in api.get("/api/jobs").json())
+    for _ in range(100):
+        if api.get(f"/api/jobs/{job_id}").json()["status"] == "done":
+            break
+        threading.Event().wait(0.05)
+    detail = api.get(f"/api/jobs/{job_id}").json()
+    assert detail["status"] == "done"
+    assert [e["stage"] for e in detail["event_log"]] == ["job", "job", "job"]
+    body = api.get(f"/api/jobs/{job_id}/events").text
+    assert body.count("event: progress") == 3
+    assert body.endswith("event: end\ndata: {}\n\n")
+    resumed = api.get(f"/api/jobs/{job_id}/events", headers={"Last-Event-ID": "1"}).text
+    assert resumed.count("event: progress") == 1
+    assert api.get(f"/api/jobs/{job_id}/events?after=2").text.count("event: progress") == 0
+
+
+def test_unknown_jobs_are_404(api):
+    for path in (
+        "/api/jobs/abc",
+        "/api/jobs/aaaaaaaaaaaa/events",
+        "/api/jobs/aaaaaaaaaaaa/files/project.json",
+    ):
+        response = api.get(path)
+        assert response.status_code == 404
+        assert response.json()["code"] in {"job_not_found", "http_error"}
+
+
+def test_queue_full_is_429(tmp_path, settings):
+    m = manager(tmp_path, max_waiting=0)
+    with TestClient(create_app(m, settings.projects_dir)) as client:
+        response = client.post("/api/jobs", json={"prompt": "Hotel to Gate"})
+    assert response.status_code == 429
+    assert response.json()["code"] == "queue_full"
+
+
+def test_files_are_served_only_from_the_project(api, settings):
+    m = api.manager
+    job = m.submit("A to B", "wan")
+    m.update(job, slug="demo")
+    root = ProjectStore(settings.projects_dir, "demo").dir
+    (root / "keyframes").mkdir(parents=True)
+    (root / "keyframes" / "01.png").write_bytes(b"png")
+    (root / "notes.txt").write_text("private")
+    (settings.projects_dir / "secret.png").write_bytes(b"x")
+
+    ok = api.get(f"/api/jobs/{job.id}/files/keyframes/01.png")
+    assert ok.status_code == 200
+    assert ok.headers["content-type"] == "image/png"
+    assert api.get(f"/api/jobs/{job.id}/files/notes.txt").status_code == 404
+    assert api.get(f"/api/jobs/{job.id}/files/../secret.png").status_code == 404
+    assert api.get(f"/api/jobs/{job.id}/files/%2e%2e/secret.png").status_code == 404
+    assert api.get(f"/api/jobs/{job.id}/files/keyframes/02.png").status_code == 404
